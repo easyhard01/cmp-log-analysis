@@ -6,6 +6,22 @@ using System.Reflection;
 
 namespace LogChart
 {
+    /// <summary>一次导出的全部参数</summary>
+    public class ExportOptions
+    {
+        public List<LogFileData> Files = new List<LogFileData>();
+        public List<string> Columns = new List<string>();
+        public double TrimHead;
+        public double TrimTail;
+        public HashSet<int> StepFilter = new HashSet<int>();   // 空 = 不过滤
+        public bool Resample;
+        public double ResampleInterval = 0.3;
+        public bool ExportPng;
+        public string OutputPath = "";
+        public Action<string> Log = delegate { };
+        public Action<int, int> Progress = delegate { };
+    }
+
     /// <summary>调用本机 Excel 生成带曲线图的工作簿</summary>
     public class ExcelExporter : IDisposable
     {
@@ -27,23 +43,56 @@ namespace LogChart
             Color.FromArgb(0xBC,0xBD,0x22), Color.FromArgb(0x17,0xBE,0xCF)
         };
 
+        private ExportOptions _opt;
+        private List<Anomaly> _anomalies;
+        private List<ChartShot> _charts;
+        private int _totalSteps;
+        private int _doneSteps;
+
         private class SheetInfo
         {
             public LogFileData Data;
             public string SheetName = "";
             public int DataRows;
+            public int AnomalyCount;
             public Dictionary<string, int> ColumnIndex = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
         }
 
-        /// <summary>生成整本 Excel，返回实际生成的 Sheet 数</summary>
-        public int Export(List<LogFileData> files, List<string> selectedColumns,
-                          double trimHead, double trimTail, string outputPath, Action<string> log)
+        private class Anomaly
         {
-            if (files == null || files.Count == 0) throw new InvalidOperationException("没有可导出的 Log 文件。");
-            if (log == null) log = delegate { };
-            if (selectedColumns == null) selectedColumns = new List<string>();
+            public string SheetName = "";
+            public string Column = "";
+            public int RowNo;
+            public int Step = -1;
+            public double Time;
+            public double Value;
+            public double Mean;
+            public double Limit;   // 3σ
+        }
 
-            string dir = Path.GetDirectoryName(outputPath);
+        private class ChartShot
+        {
+            public object Chart;
+            public string Name = "";
+        }
+
+        // ==================== 主流程 ====================
+
+        public int Export(ExportOptions o)
+        {
+            if (o == null) throw new InvalidOperationException("导出参数为空。");
+            if (o.Files == null || o.Files.Count == 0) throw new InvalidOperationException("没有可导出的 Log 文件。");
+            if (o.Columns == null) o.Columns = new List<string>();
+            if (o.Log == null) o.Log = delegate { };
+            if (o.Progress == null) o.Progress = delegate { };
+
+            _opt = o;
+            _anomalies = new List<Anomaly>();
+            _charts = new List<ChartShot>();
+            _doneSteps = 0;
+            _totalSteps = o.Files.Count + 4 + (o.Resample ? 1 : 0);
+
+            string dir = Path.GetDirectoryName(o.OutputPath);
             if (!string.IsNullOrEmpty(dir) && !Directory.Exists(dir)) Directory.CreateDirectory(dir);
 
             OpenExcel();
@@ -54,13 +103,14 @@ namespace LogChart
                 List<SheetInfo> infos = new List<SheetInfo>();
                 int created = 0;
 
-                // 逐个 Log 写明细 Sheet
-                foreach (LogFileData f in files)
+                // 1. 逐个 Log 写明细 Sheet
+                foreach (LogFileData f in o.Files)
                 {
-                    f.ApplyTrim(trimHead, trimTail);
+                    f.ApplyFilter(o.TrimHead, o.TrimTail, o.StepFilter);
                     if (f.Times.Count == 0)
                     {
-                        log("  " + f.FileName + " 剔除后没有数据，跳过。");
+                        o.Log("  " + f.FileName + " 过滤后没有数据，跳过。");
+                        NextStep("");
                         continue;
                     }
 
@@ -72,35 +122,62 @@ namespace LogChart
                     ws.Name = sheetName;
                     created++;
 
-                    SheetInfo info = WriteDetailSheet(ws, f, selectedColumns, sheetName);
+                    SheetInfo info = WriteDetailSheet(ws, f, o.Columns, sheetName);
                     infos.Add(info);
-                    log("  " + sheetName + "：" + f.Times.Count + " 行");
+                    o.Log("  " + sheetName + "：" + f.Times.Count + " 行" +
+                          (info.AnomalyCount > 0 ? "，异常点 " + info.AnomalyCount + " 个（已标红）" : ""));
+                    NextStep("");
                 }
 
-                if (infos.Count == 0) throw new InvalidOperationException("所有 Log 剔除后都没有数据，请检查时间范围设置。");
+                if (infos.Count == 0) throw new InvalidOperationException("所有 Log 过滤后都没有数据，请检查时间范围 / StepID 设置。");
 
-                // 汇总 Sheet
                 usedNames.Add("汇总");
                 usedNames.Add("统计");
+                usedNames.Add("异常清单");
+                usedNames.Add("对比");
+
+                // 2. 汇总 Sheet
                 dynamic sumWs = sheets.Add(Missing.Value, sheets[sheets.Count], 1, Missing.Value);
                 sumWs.Name = "汇总";
-                log("  正在写汇总 Sheet ...");
-                WriteSummarySheet(sumWs, infos, selectedColumns, trimHead, trimTail);
+                o.Log("  正在写汇总 Sheet ...");
+                WriteSummarySheet(sumWs, infos, o.Columns, o.TrimHead, o.TrimTail);
+                NextStep("汇总完成");
 
-                // 统计 Sheet
+                // 3. 统计 Sheet（按 StepID 分组）
                 dynamic statWs = sheets.Add(Missing.Value, sheets[sheets.Count], 1, Missing.Value);
                 statWs.Name = "统计";
-                log("  正在写统计 Sheet（AVERAGE / STDEV.S） ...");
-                WriteStatsSheet(statWs, infos, selectedColumns);
+                o.Log("  正在写统计 Sheet（AVERAGE / STDEV.S / Min / Max / 超差） ...");
+                WriteStatsSheet(statWs, infos, o.Columns);
+                NextStep("统计完成");
 
-                // 汇总排到第一个位置
+                // 4. 重采样对比 Sheet
+                if (o.Resample)
+                {
+                    dynamic cmpWs = sheets.Add(Missing.Value, sheets[sheets.Count], 1, Missing.Value);
+                    cmpWs.Name = "对比";
+                    o.Log("  正在写重采样对比 Sheet（间隔 " + o.ResampleInterval + " 秒） ...");
+                    WriteCompareSheet(cmpWs, infos, o.Columns, o.ResampleInterval);
+                    NextStep("对比表完成");
+                }
+
+                // 5. 异常清单
+                dynamic anoWs = sheets.Add(Missing.Value, sheets[sheets.Count], 1, Missing.Value);
+                anoWs.Name = "异常清单";
+                WriteAnomalySheet(anoWs);
+                NextStep("异常清单完成");
+
+                // 6. 保存
                 sumWs.Move(sheets[1], Missing.Value);
-
                 _app.Calculation = xlCalculationAutomatic;
                 try { _app.Calculate(); } catch { }
 
-                if (File.Exists(outputPath)) File.Delete(outputPath);
-                _book.SaveAs(outputPath, 51);   // 51 = xlsx
+                if (File.Exists(o.OutputPath)) File.Delete(o.OutputPath);
+                _book.SaveAs(o.OutputPath, 51);   // 51 = xlsx
+                NextStep("文件已保存");
+
+                // 7. 导出图片
+                if (o.ExportPng) ExportChartsToPng(o);
+
                 return infos.Count;
             }
             finally
@@ -109,7 +186,14 @@ namespace LogChart
             }
         }
 
-        // ---------------- 明细 Sheet ----------------
+        private void NextStep(string msg)
+        {
+            _doneSteps++;
+            try { _opt.Progress(_doneSteps, _totalSteps); } catch { }
+            if (!string.IsNullOrEmpty(msg)) _opt.Log("  " + msg);
+        }
+
+        // ==================== 明细 Sheet ====================
 
         private SheetInfo WriteDetailSheet(dynamic ws, LogFileData f, List<string> chartCols, string sheetName)
         {
@@ -133,15 +217,13 @@ namespace LogChart
             dynamic rng = ws.Range[ws.Cells[1, 1], ws.Cells[nRow + 1, nCol + 1]];
             rng.Value2 = arr;
 
-            // 表头样式
             dynamic hdr = ws.Range[ws.Cells[1, 1], ws.Cells[1, nCol + 1]];
             hdr.Font.Bold = true;
             hdr.Interior.Color = ColorTranslator.ToOle(Color.FromArgb(217, 225, 242));
-            hdr.HorizontalAlignment = -4108;   // 居中
+            hdr.HorizontalAlignment = -4108;
             hdr.WrapText = true;
             hdr.VerticalAlignment = -4108;
 
-            // 时间列格式
             dynamic timeCol = ws.Range[ws.Cells[2, 1], ws.Cells[nRow + 1, 1]];
             timeCol.NumberFormat = "0.000";
 
@@ -156,9 +238,51 @@ namespace LogChart
             info.Data = f;
             info.SheetName = sheetName;
             info.DataRows = nRow;
-            for (int j = 0; j < nCol; j++) info.ColumnIndex[f.Columns[j]] = j + 2;   // Excel 列号，B=2
+            for (int j = 0; j < nCol; j++) info.ColumnIndex[f.Columns[j]] = j + 2;
 
-            // 曲线图（画在数据右侧，避免压住数据）
+            // 异常点：按列算均值与 3σ，超出的单元格标红，并记录到清单
+            for (int j = 0; j < nCol; j++)
+            {
+                List<int> allRows = new List<int>();
+                for (int i = 0; i < nRow; i++) allRows.Add(i);
+                List<double> values = LogMath.ColumnValues(f, j, allRows);
+                if (values.Count < 3) continue;
+
+                double mean = LogMath.Mean(values);
+                double sd = LogMath.SampleStDev(values);
+                if (double.IsNaN(sd) || sd <= 0) continue;
+                double limit = 3 * sd;
+
+                int marked = 0;
+                for (int i = 0; i < nRow && marked < 300; i++)
+                {
+                    double[] vals = f.Values[i];
+                    if (j >= vals.Length) continue;
+                    double v = vals[j];
+                    if (double.IsNaN(v)) continue;
+                    if (Math.Abs(v - mean) <= limit) continue;
+
+                    dynamic cell = ws.Cells[i + 2, j + 2];
+                    cell.Font.Color = ColorTranslator.ToOle(Color.FromArgb(192, 0, 0));
+                    cell.Font.Bold = true;
+                    cell.Interior.Color = ColorTranslator.ToOle(Color.FromArgb(255, 235, 235));
+                    marked++;
+
+                    Anomaly a = new Anomaly();
+                    a.SheetName = sheetName;
+                    a.Column = f.Columns[j];
+                    a.RowNo = i + 2;
+                    a.Step = f.Steps[i];
+                    a.Time = f.Times[i];
+                    a.Value = v;
+                    a.Mean = mean;
+                    a.Limit = limit;
+                    _anomalies.Add(a);
+                }
+                info.AnomalyCount += marked;
+            }
+
+            // 曲线图
             List<string> drawCols = new List<string>();
             foreach (string c in chartCols)
             {
@@ -183,13 +307,21 @@ namespace LogChart
             return info;
         }
 
-        // ---------------- 汇总 Sheet ----------------
+        // ==================== 汇总 Sheet ====================
 
         private void WriteSummarySheet(dynamic ws, List<SheetInfo> infos, List<string> cols,
                                        double trimHead, double trimTail)
         {
             int maxCol = Math.Max(2, cols.Count + 1);
-            ws.Cells[1, 1].Value2 = string.Format("Log 数据汇总（已剔除前 {0} 秒、后 {1} 秒）", trimHead, trimTail);
+            string title = string.Format("Log 数据汇总（已剔除前 {0} 秒、后 {1} 秒", trimHead, trimTail);
+            if (_opt.StepFilter != null && _opt.StepFilter.Count > 0)
+            {
+                List<int> steps = new List<int>(_opt.StepFilter);
+                steps.Sort();
+                title += "，只含 StepID " + string.Join(",", steps.ConvertAll(x => x.ToString()).ToArray());
+            }
+            title += "）";
+            ws.Cells[1, 1].Value2 = title;
             if (maxCol > 1) ws.Range[ws.Cells[1, 1], ws.Cells[1, maxCol]].Merge();
             ws.Cells[1, 1].Font.Bold = true;
             ws.Cells[1, 1].Font.Size = 12;
@@ -199,16 +331,14 @@ namespace LogChart
             List<int> segRowCounts = new List<int>();
             foreach (SheetInfo info in infos)
             {
-                // 段标题
-                string title = info.SheetName;
-                if (!string.IsNullOrEmpty(info.Data.Tag)) title += "  (" + info.Data.Tag + ")";
-                ws.Cells[row, 1].Value2 = title;
+                string caption = info.SheetName;
+                if (!string.IsNullOrEmpty(info.Data.Tag)) caption += "  (" + info.Data.Tag + ")";
+                ws.Cells[row, 1].Value2 = caption;
                 if (maxCol > 1) ws.Range[ws.Cells[row, 1], ws.Cells[row, maxCol]].Merge();
                 ws.Cells[row, 1].Font.Bold = true;
                 ws.Cells[row, 1].Interior.Color = ColorTranslator.ToOle(Color.FromArgb(221, 235, 247));
                 row++;
 
-                // 表头
                 ws.Cells[row, 1].Value2 = "时间(s)";
                 for (int j = 0; j < cols.Count; j++) ws.Cells[row, j + 2].Value2 = cols[j];
                 dynamic hdr = ws.Range[ws.Cells[row, 1], ws.Cells[row, Math.Max(2, cols.Count + 1)]];
@@ -237,8 +367,9 @@ namespace LogChart
                         for (int j = 0; j < m; j++)
                         {
                             int k = dataIdx[j];
-                            arr[i, j + 1] = (k < 0 || k >= v.Length) ? null
-                                          : (double.IsNaN(v[k]) ? null : (object)v[k]);
+                            arr[i, j + 1] = (k < 0 || k >= v.Length)
+                                ? null
+                                : (double.IsNaN(v[k]) ? null : (object)v[k]);
                         }
                     }
 
@@ -248,7 +379,7 @@ namespace LogChart
 
                 segStartRows.Add(r0);
                 segRowCounts.Add(rows);
-                row = r0 + rows + 1;   // 空一行
+                row = r0 + rows + 1;
             }
 
             ws.Columns.AutoFit();
@@ -261,7 +392,6 @@ namespace LogChart
                 return;
             }
 
-            // 汇总曲线图：所有 Log 的所有选中列都画在一张图上
             double left = (double)ws.Cells[1, Math.Max(3, cols.Count + 3)].Left + 20;
             dynamic ch = AddChart(ws, "汇总曲线", left, 8, 720, 420);
 
@@ -276,7 +406,7 @@ namespace LogChart
 
                 for (int j = 0; j < cols.Count; j++)
                 {
-                    if (!info.ColumnIndex.ContainsKey(cols[j])) continue;   // 该 Log 没这一列
+                    if (!info.ColumnIndex.ContainsKey(cols[j])) continue;
                     string seriesName = string.IsNullOrEmpty(info.Data.Tag)
                         ? info.SheetName + " " + cols[j]
                         : info.Data.Tag + " " + cols[j];
@@ -288,51 +418,260 @@ namespace LogChart
             SetAxisTitles(ch, "时间(s)", "数值（单位见图例列名）");
         }
 
-        // ---------------- 统计 Sheet ----------------
+        // ==================== 统计 Sheet ====================
 
         private void WriteStatsSheet(dynamic ws, List<SheetInfo> infos, List<string> cols)
         {
-            string[] heads = new string[] { "Log", "列名", "样本数", "AVERAGE", "STDEV.S" };
+            string[] heads = new string[]
+            {
+                "Log", "StepID", "列名", "样本数", "AVERAGE", "STDEV.S", "Min", "Max", "极差", "超出±3σ点数"
+            };
             for (int i = 0; i < heads.Length; i++) ws.Cells[1, i + 1].Value2 = heads[i];
             dynamic hdr = ws.Range[ws.Cells[1, 1], ws.Cells[1, heads.Length]];
             hdr.Font.Bold = true;
             hdr.Interior.Color = ColorTranslator.ToOle(Color.FromArgb(217, 225, 242));
+            hdr.WrapText = true;
+            hdr.HorizontalAlignment = -4108;
 
             int row = 2;
             foreach (SheetInfo info in infos)
             {
-                foreach (string col in cols)
+                List<int> steps = info.Data.DistinctSteps();
+                if (steps.Count == 0) continue;
+
+                foreach (int step in steps)
                 {
-                    int excelCol;
-                    if (!info.ColumnIndex.TryGetValue(col, out excelCol)) continue;
+                    List<int> rowIdx = new List<int>();
+                    for (int i = 0; i < info.Data.Steps.Count; i++)
+                    {
+                        if (info.Data.Steps[i] == step) rowIdx.Add(i);
+                    }
+                    if (rowIdx.Count == 0) continue;
 
-                    string letter = ColumnLetter(excelCol);
-                    string sheetRef = "'" + info.SheetName.Replace("'", "''") + "'";
-                    string rng = sheetRef + "!" + letter + "2:" + letter + (info.DataRows + 1);
+                    foreach (string col in cols)
+                    {
+                        int excelCol;
+                        if (!info.ColumnIndex.TryGetValue(col, out excelCol)) continue;
+                        List<double> vals = LogMath.ColumnValues(info.Data, excelCol - 2, rowIdx);
+                        if (vals.Count == 0) continue;
 
-                    ws.Cells[row, 1].Value2 = info.SheetName;
-                    ws.Cells[row, 2].Value2 = col;
-                    ws.Cells[row, 3].Value2 = info.DataRows;
-                    ws.Cells[row, 4].Formula = "=IFERROR(AVERAGE(" + rng + "),\"\")";
-                    ws.Cells[row, 5].Formula = "=IFERROR(STDEV.S(" + rng + "),\"\")";
-                    row++;
+                        double mean = LogMath.Mean(vals);
+                        double sd = LogMath.SampleStDev(vals);
+                        double min = LogMath.Min(vals);
+                        double max = LogMath.Max(vals);
+                        int outliers = 0;
+                        if (!double.IsNaN(sd) && sd > 0)
+                        {
+                            for (int k = 0; k < vals.Count; k++)
+                            {
+                                if (Math.Abs(vals[k] - mean) > 3 * sd) outliers++;
+                            }
+                        }
+
+                        ws.Cells[row, 1].Value2 = info.SheetName;
+                        ws.Cells[row, 2].Value2 = step < 0 ? "-" : step.ToString();
+                        ws.Cells[row, 3].Value2 = col;
+                        ws.Cells[row, 4].Value2 = vals.Count;
+                        ws.Cells[row, 5].Value2 = NumOrEmpty(mean);
+                        ws.Cells[row, 6].Value2 = NumOrEmpty(sd);
+                        ws.Cells[row, 7].Value2 = NumOrEmpty(min);
+                        ws.Cells[row, 8].Value2 = NumOrEmpty(max);
+                        ws.Cells[row, 9].Value2 = NumOrEmpty(max - min);
+                        ws.Cells[row, 10].Value2 = outliers;
+                        row++;
+                    }
                 }
             }
 
             if (row > 2)
             {
-                ws.Range[ws.Cells[2, 4], ws.Cells[row - 1, 5]].NumberFormat = "0.0000";
+                ws.Range[ws.Cells[2, 5], ws.Cells[row - 1, 9]].NumberFormat = "0.0000";
+                ws.Range[ws.Cells[1, 1], ws.Cells[row - 1, 10]].Borders.LineStyle = 1;
+                ws.Range[ws.Cells[1, 1], ws.Cells[row - 1, 10]].Borders.Color = ColorTranslator.ToOle(Color.FromArgb(213, 222, 234));
             }
             else
             {
-                ws.Cells[2, 1].Value2 = "没有勾选任何列，无法统计。";
+                ws.Cells[2, 1].Value2 = "没有可统计的数据。";
                 ws.Cells[2, 1].Font.Color = ColorTranslator.ToOle(Color.Red);
             }
             ws.Columns.AutoFit();
-            ws.Columns[2].ColumnWidth = 36;
+            ws.Columns[3].ColumnWidth = 34;
         }
 
-        // ---------------- 图表与工具 ----------------
+        private static object NumOrEmpty(double v)
+        {
+            return double.IsNaN(v) ? (object)null : v;
+        }
+
+        // ==================== 重采样对比 Sheet ====================
+
+        private class CompareSegment
+        {
+            public string Column = "";
+            public List<SheetInfo> Use = new List<SheetInfo>();
+            public int Row;
+            public int Rows;
+            public int MaxCol;
+        }
+
+        private void WriteCompareSheet(dynamic ws, List<SheetInfo> infos, List<string> cols, double interval)
+        {
+            if (interval <= 0) interval = 0.3;
+
+            int lastCol = Math.Max(2, cols.Count + 1);
+            ws.Cells[1, 1].Value2 = string.Format("重采样对齐对比（固定间隔 {0:0.###} 秒，线性插值）", interval);
+            if (lastCol > 1) ws.Range[ws.Cells[1, 1], ws.Cells[1, lastCol]].Merge();
+            ws.Cells[1, 1].Font.Bold = true;
+            ws.Cells[1, 1].Font.Size = 12;
+
+            List<CompareSegment> segments = new List<CompareSegment>();
+            int row = 3;
+
+            foreach (string col in cols)
+            {
+                List<SheetInfo> use = new List<SheetInfo>();
+                foreach (SheetInfo info in infos)
+                {
+                    if (info.ColumnIndex.ContainsKey(col) && info.Data.Times.Count > 0) use.Add(info);
+                }
+                if (use.Count == 0) continue;
+
+                double end = double.MaxValue;
+                foreach (SheetInfo u in use)
+                {
+                    double t = u.Data.Times[u.Data.Times.Count - 1];
+                    if (t < end) end = t;
+                }
+                if (end < 0) continue;
+                int n = (int)Math.Floor(end / interval) + 1;
+                if (n <= 0) continue;
+
+                int maxCol = 1 + use.Count;
+
+                ws.Cells[row, 1].Value2 = col;
+                if (maxCol > 1) ws.Range[ws.Cells[row, 1], ws.Cells[row, maxCol]].Merge();
+                ws.Cells[row, 1].Font.Bold = true;
+                ws.Cells[row, 1].Interior.Color = ColorTranslator.ToOle(Color.FromArgb(221, 235, 247));
+                row++;
+
+                ws.Cells[row, 1].Value2 = "时间(s)";
+                for (int k = 0; k < use.Count; k++)
+                {
+                    string name = string.IsNullOrEmpty(use[k].Data.Tag) ? use[k].SheetName : use[k].Data.Tag;
+                    ws.Cells[row, k + 2].Value2 = name;
+                }
+                dynamic hdr = ws.Range[ws.Cells[row, 1], ws.Cells[row, maxCol]];
+                hdr.Font.Bold = true;
+                hdr.Interior.Color = ColorTranslator.ToOle(Color.FromArgb(217, 225, 242));
+                row++;
+
+                int r0 = row;
+                object[,] arr = new object[n, maxCol];
+                for (int i = 0; i < n; i++)
+                {
+                    double t = i * interval;
+                    arr[i, 0] = Math.Round(t, 3);
+                    for (int k = 0; k < use.Count; k++)
+                    {
+                        int ci = use[k].ColumnIndex[col] - 2;
+                        double v = LogMath.Interpolate(use[k].Data, ci, t);
+                        arr[i, k + 1] = double.IsNaN(v) ? null : (object)v;
+                    }
+                }
+                ws.Range[ws.Cells[r0, 1], ws.Cells[r0 + n - 1, maxCol]].Value2 = arr;
+                ws.Range[ws.Cells[r0, 1], ws.Cells[r0 + n - 1, 1]].NumberFormat = "0.000";
+
+                CompareSegment seg = new CompareSegment();
+                seg.Column = col;
+                seg.Use = use;
+                seg.Row = r0;
+                seg.Rows = n;
+                seg.MaxCol = maxCol;
+                segments.Add(seg);
+
+                row = r0 + n + 1;
+            }
+
+            ws.Columns.AutoFit();
+            ws.Columns[1].ColumnWidth = 10;
+
+            foreach (CompareSegment seg in segments)
+            {
+                double left = (double)ws.Cells[1, seg.MaxCol + 3].Left + 20;
+                double top = (double)ws.Cells[Math.Max(1, seg.Row - 2), 1].Top - 4;
+                dynamic ch = AddChart(ws, "对比_" + seg.Column, left, top, 680, 380);
+                int colorIdx = 0;
+                foreach (SheetInfo u in seg.Use)
+                {
+                    string name = string.IsNullOrEmpty(u.Data.Tag) ? u.SheetName : u.Data.Tag;
+                    AddSeries(ch, ws, 1, colorIdx + 2, seg.Row, seg.Row + seg.Rows - 1,
+                              name + " " + seg.Column, SeriesColors[colorIdx % SeriesColors.Length]);
+                    colorIdx++;
+                }
+                SetAxisTitles(ch, "时间(s)", UnitOf(seg.Column));
+            }
+        }
+
+        // ==================== 异常清单 Sheet ====================
+
+        private void WriteAnomalySheet(dynamic ws)
+        {
+            string[] heads = new string[]
+            {
+                "Log", "列名", "明细行号", "时间(s)", "StepID", "数值", "均值", "±3σ 下限", "±3σ 上限"
+            };
+            for (int i = 0; i < heads.Length; i++) ws.Cells[1, i + 1].Value2 = heads[i];
+            dynamic hdr = ws.Range[ws.Cells[1, 1], ws.Cells[1, heads.Length]];
+            hdr.Font.Bold = true;
+            hdr.Interior.Color = ColorTranslator.ToOle(Color.FromArgb(217, 225, 242));
+            hdr.WrapText = true;
+
+            if (_anomalies.Count == 0)
+            {
+                ws.Cells[2, 1].Value2 = "本次导出没有超出 ±3σ 的异常点。";
+                ws.Cells[2, 1].Font.Color = ColorTranslator.ToOle(Color.FromArgb(0, 128, 0));
+                ws.Columns.AutoFit();
+                return;
+            }
+
+            List<Anomaly> list = new List<Anomaly>(_anomalies);
+            list.Sort(delegate(Anomaly a, Anomaly b)
+            {
+                int c = string.Compare(a.SheetName, b.SheetName, StringComparison.OrdinalIgnoreCase);
+                if (c != 0) return c;
+                c = string.Compare(a.Column, b.Column, StringComparison.OrdinalIgnoreCase);
+                if (c != 0) return c;
+                return a.Time.CompareTo(b.Time);
+            });
+
+            int row = 2;
+            foreach (Anomaly a in list)
+            {
+                ws.Cells[row, 1].Value2 = a.SheetName;
+                ws.Cells[row, 2].Value2 = a.Column;
+                ws.Cells[row, 3].Value2 = a.RowNo;
+                ws.Cells[row, 4].Value2 = a.Time;
+                ws.Cells[row, 5].Value2 = a.Step < 0 ? "-" : a.Step.ToString();
+                ws.Cells[row, 6].Value2 = a.Value;
+                ws.Cells[row, 7].Value2 = a.Mean;
+                ws.Cells[row, 8].Value2 = a.Mean - a.Limit;
+                ws.Cells[row, 9].Value2 = a.Mean + a.Limit;
+                ws.Cells[row, 4].NumberFormat = "0.000";
+                ws.Cells[row, 6].NumberFormat = "0.0000";
+                ws.Cells[row, 7].NumberFormat = "0.0000";
+                ws.Cells[row, 8].NumberFormat = "0.0000";
+                ws.Cells[row, 9].NumberFormat = "0.0000";
+                row++;
+            }
+
+            dynamic body = ws.Range[ws.Cells[1, 1], ws.Cells[row - 1, heads.Length]];
+            body.Borders.LineStyle = 1;
+            body.Borders.Color = ColorTranslator.ToOle(Color.FromArgb(213, 222, 234));
+            ws.Columns.AutoFit();
+            ws.Columns[2].ColumnWidth = 34;
+        }
+
+        // ==================== 图表与工具 ====================
 
         private dynamic AddChart(dynamic ws, string title, double left, double top, double width, double height)
         {
@@ -354,6 +693,12 @@ namespace LogChart
             ch.Legend.Position = xlLegendPositionBottom;
             ch.Legend.Font.Size = 8;
             ch.ChartArea.Font.Size = 9;
+
+            ChartShot shot = new ChartShot();
+            shot.Chart = ch;
+            shot.Name = title;
+            _charts.Add(shot);
+
             return ch;
         }
 
@@ -397,6 +742,42 @@ namespace LogChart
             catch { }
         }
 
+        /// <summary>把每张图另存为 PNG，放在输出文件同目录的 xxx_图片 文件夹</summary>
+        private void ExportChartsToPng(ExportOptions o)
+        {
+            if (_charts.Count == 0) return;
+            string baseName = Path.GetFileNameWithoutExtension(o.OutputPath);
+            string dir = Path.Combine(Path.GetDirectoryName(o.OutputPath), baseName + "_图片");
+            if (!Directory.Exists(dir)) Directory.CreateDirectory(dir);
+
+            int ok = 0;
+            foreach (ChartShot shot in _charts)
+            {
+                try
+                {
+                    string file = Path.Combine(dir, SafeFileName(shot.Name) + ".png");
+                    dynamic ch = shot.Chart;
+                    ch.Export(file, "PNG");
+                    ok++;
+                }
+                catch (Exception ex)
+                {
+                    o.Log("  图片导出失败：" + shot.Name + "（" + ex.Message + "）");
+                }
+            }
+            o.Log("  图表图片已导出 " + ok + " 张：" + dir);
+        }
+
+        private static string SafeFileName(string name)
+        {
+            if (string.IsNullOrEmpty(name)) return "chart";
+            char[] bad = Path.GetInvalidFileNameChars();
+            foreach (char c in bad) name = name.Replace(c, '_');
+            name = name.Replace(' ', '_').Replace(',', '_').Replace('/', '_').Replace('\\', '_');
+            if (name.Length > 80) name = name.Substring(0, 80);
+            return name;
+        }
+
         /// <summary>从列名里取单位，如 FlowControl1 Read/ml/min -> ml/min</summary>
         private static string UnitOf(string columnName)
         {
@@ -436,7 +817,9 @@ namespace LogChart
             int n = 1;
             while (used.Contains(name)
                    || string.Equals(name, "汇总", StringComparison.OrdinalIgnoreCase)
-                   || string.Equals(name, "统计", StringComparison.OrdinalIgnoreCase))
+                   || string.Equals(name, "统计", StringComparison.OrdinalIgnoreCase)
+                   || string.Equals(name, "对比", StringComparison.OrdinalIgnoreCase)
+                   || string.Equals(name, "异常清单", StringComparison.OrdinalIgnoreCase))
             {
                 string suffix = "(" + n + ")";
                 int keep = Math.Min(baseName.Length, 31 - suffix.Length);
@@ -447,7 +830,7 @@ namespace LogChart
             return name;
         }
 
-        // ---------------- Excel 生命周期 ----------------
+        // ==================== Excel 生命周期 ====================
 
         private void OpenExcel()
         {

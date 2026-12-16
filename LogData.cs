@@ -13,17 +13,21 @@ namespace LogChart
         public string FileName = "";   // 不含扩展名，直接拿来当 Sheet 名
         public string Tag = "";        // 第一行第 2 列，例如 C2W3
 
-        /// <summary>列名，顺序与数据数组一致</summary>
+        /// <summary>列名，顺序与数据数组一致（第 0 列通常是 StepID）</summary>
         public List<string> Columns = new List<string>();
 
         /// <summary>原始数据：相对第一行的秒数</summary>
         public List<double> RawOffsets = new List<double>();
 
+        /// <summary>原始数据：每行的 StepID，解析不到为 -1</summary>
+        public List<int> RawSteps = new List<int>();
+
         /// <summary>原始数据：每行一个 double[]，缺失值为 double.NaN</summary>
         public List<double[]> RawValues = new List<double[]>();
 
-        // 按“剔除前 N 秒/后 M 秒”过滤之后的视图，导出只用这两个
+        // 过滤（时间 + StepID）之后的视图，导出只用这两个
         public List<double> Times = new List<double>();
+        public List<int> Steps = new List<int>();
         public List<double[]> Values = new List<double[]>();
 
         public double RawDuration
@@ -31,22 +35,28 @@ namespace LogChart
             get { return RawOffsets.Count == 0 ? 0 : RawOffsets[RawOffsets.Count - 1]; }
         }
 
-        /// <summary>剔除开头 headSeconds 秒和结尾 tailSeconds 秒</summary>
-        public void ApplyTrim(double headSeconds, double tailSeconds)
+        /// <summary>剔除开头 headSeconds 秒、结尾 tailSeconds 秒，并按 StepID 过滤（空集合=全部）</summary>
+        public void ApplyFilter(double headSeconds, double tailSeconds, HashSet<int> stepFilter)
         {
             Times.Clear();
+            Steps.Clear();
             Values.Clear();
             if (RawOffsets.Count == 0) return;
 
             double total = RawOffsets[RawOffsets.Count - 1];
             double from = headSeconds;
             double to = total - tailSeconds;
+            bool useStep = stepFilter != null && stepFilter.Count > 0;
+
             for (int i = 0; i < RawOffsets.Count; i++)
             {
                 double t = RawOffsets[i];
                 if (t < from) continue;
                 if (t > to) continue;
+                if (useStep && !stepFilter.Contains(RawSteps[i])) continue;
+
                 Times.Add(t);
+                Steps.Add(RawSteps[i]);
                 Values.Add(RawValues[i]);
             }
         }
@@ -54,6 +64,18 @@ namespace LogChart
         public int IndexOfColumn(string name)
         {
             return Columns.FindIndex(c => string.Equals(c, name, StringComparison.OrdinalIgnoreCase));
+        }
+
+        /// <summary>过滤后出现过的 StepID（升序，-1 表示未知）</summary>
+        public List<int> DistinctSteps()
+        {
+            List<int> list = new List<int>();
+            foreach (int s in Steps)
+            {
+                if (!list.Contains(s)) list.Add(s);
+            }
+            list.Sort();
+            return list;
         }
     }
 
@@ -113,6 +135,15 @@ namespace LogChart
                 if (!TryParseTime(cells[0], out t)) continue;
                 if (first == DateTime.MinValue) first = t;
 
+                // 第 2 列是 StepID
+                int step = -1;
+                if (cells.Length > 2)
+                {
+                    int tmp;
+                    if (int.TryParse(cells[2].Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out tmp))
+                        step = tmp;
+                }
+
                 double[] vals = new double[d.Columns.Count];
                 for (int i = 0; i < vals.Length; i++)
                 {
@@ -128,6 +159,7 @@ namespace LogChart
                 }
 
                 d.RawOffsets.Add(Math.Round((t - first).TotalSeconds, 3));
+                d.RawSteps.Add(step);
                 d.RawValues.Add(vals);
             }
 
@@ -163,6 +195,92 @@ namespace LogChart
             }
 
             return DateTime.TryParse(s, CultureInfo.InvariantCulture, DateTimeStyles.None, out value);
+        }
+    }
+
+    /// <summary>统计与重采样的小工具</summary>
+    public static class LogMath
+    {
+        /// <summary>取某列在指定行范围内的有效值（跳过 NaN）</summary>
+        public static List<double> ColumnValues(LogFileData d, int columnIndex, List<int> rowIndexes)
+        {
+            List<double> result = new List<double>();
+            for (int k = 0; k < rowIndexes.Count; k++)
+            {
+                int i = rowIndexes[k];
+                if (i < 0 || i >= d.Values.Count) continue;
+                double[] v = d.Values[i];
+                if (columnIndex < 0 || columnIndex >= v.Length) continue;
+                if (double.IsNaN(v[columnIndex])) continue;
+                result.Add(v[columnIndex]);
+            }
+            return result;
+        }
+
+        public static double Mean(List<double> values)
+        {
+            if (values == null || values.Count == 0) return double.NaN;
+            double sum = 0;
+            for (int i = 0; i < values.Count; i++) sum += values[i];
+            return sum / values.Count;
+        }
+
+        /// <summary>样本标准差（等价 Excel 的 STDEV.S）</summary>
+        public static double SampleStDev(List<double> values)
+        {
+            if (values == null || values.Count < 2) return double.NaN;
+            double mean = Mean(values);
+            double sum = 0;
+            for (int i = 0; i < values.Count; i++)
+            {
+                double d = values[i] - mean;
+                sum += d * d;
+            }
+            return Math.Sqrt(sum / (values.Count - 1));
+        }
+
+        public static double Min(List<double> values)
+        {
+            if (values == null || values.Count == 0) return double.NaN;
+            double m = values[0];
+            for (int i = 1; i < values.Count; i++) if (values[i] < m) m = values[i];
+            return m;
+        }
+
+        public static double Max(List<double> values)
+        {
+            if (values == null || values.Count == 0) return double.NaN;
+            double m = values[0];
+            for (int i = 1; i < values.Count; i++) if (values[i] > m) m = values[i];
+            return m;
+        }
+
+        /// <summary>线性插值：t 时刻第 columnIndex 列的值，取不到返回 NaN</summary>
+        public static double Interpolate(LogFileData d, int columnIndex, double t)
+        {
+            int n = d.Times.Count;
+            if (n == 0) return double.NaN;
+            if (t < d.Times[0] || t > d.Times[n - 1]) return double.NaN;
+
+            int lo = 0, hi = n - 1;
+            while (lo < hi - 1)
+            {
+                int mid = (lo + hi) / 2;
+                if (d.Times[mid] <= t) lo = mid; else hi = mid;
+            }
+
+            double[] v0 = d.Values[lo];
+            double[] v1 = d.Values[hi];
+            if (columnIndex >= v0.Length || columnIndex >= v1.Length) return double.NaN;
+
+            double y0 = v0[columnIndex];
+            double y1 = v1[columnIndex];
+            if (double.IsNaN(y0) || double.IsNaN(y1)) return double.NaN;
+
+            double dt = d.Times[hi] - d.Times[lo];
+            if (dt <= 0) return y1;
+            double k = (t - d.Times[lo]) / dt;
+            return y0 + (y1 - y0) * k;
         }
     }
 }

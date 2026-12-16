@@ -1,7 +1,11 @@
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.Drawing;
+using System.Drawing.Drawing2D;
+using System.Globalization;
 using System.IO;
+using System.Text;
 using System.Threading;
 using System.Windows.Forms;
 
@@ -12,24 +16,119 @@ namespace LogChart
         private readonly List<LogFileData> _files = new List<LogFileData>();
         private readonly HashSet<string> _checkedColumns = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         private bool _busy;
-        private bool _fillingCols;
+
+        private List<string> _rememberedColumns;
+        private List<string> _rememberedFiles;
+
+        private static readonly Color[] PreviewColors = new Color[]
+        {
+            Color.FromArgb(0x1F,0x77,0xB4), Color.FromArgb(0xFF,0x7F,0x0E),
+            Color.FromArgb(0x2C,0xA0,0x2C), Color.FromArgb(0xD6,0x27,0x28),
+            Color.FromArgb(0x94,0x67,0xBD), Color.FromArgb(0x8C,0x56,0x4B),
+            Color.FromArgb(0xE3,0x77,0xC2), Color.FromArgb(0x17,0xBE,0xCF)
+        };
+
+        private string SettingsFile
+        {
+            get { return Path.Combine(Application.StartupPath, "settings.ini"); }
+        }
 
         public Form1()
         {
             InitializeComponent();
+            DoubleBuffered = true;
 
-            lvLogs.Columns.Add("文件", 190);
-            lvLogs.Columns.Add("名称", 70);
-            lvLogs.Columns.Add("行数", 70);
-            lvLogs.Columns.Add("时长(s)", 75);
-            lvLogs.Columns.Add("列数", 90);
+            lvLogs.Columns.Add("文件", 170);
+            lvLogs.Columns.Add("名称", 60);
+            lvLogs.Columns.Add("行数", 55);
+            lvLogs.Columns.Add("时长(s)", 60);
+            lvLogs.Columns.Add("列数", 55);
+
+            ImageList rowHeight = new ImageList();
+            rowHeight.ImageSize = new Size(1, 24);
+            lvLogs.SmallImageList = rowHeight;
 
             txtFolder.Text = Application.StartupPath;
             txtOut.Text = Path.Combine(Application.StartupPath, "Log汇总.xlsx");
             numHead.Value = 3m;
             numTail.Value = 1m;
 
-            UiLog("使用步骤：选文件夹 → 扫描 Log → 勾选纵坐标列 → 设置剔除时间 → 生成 Excel。");
+            ApplyTheme();
+            LoadSettings();
+
+            UiLog("使用步骤：选文件夹 → 扫描 Log → 勾选纵坐标列（右侧可预览）→ 设置过滤条件 → 生成 Excel。");
+            UiLog("也可以直接把 txt 文件或文件夹拖进窗口。");
+
+            this.Shown += delegate
+            {
+                if (!_busy && Directory.Exists(txtFolder.Text)) ScanFolder();
+            };
+        }
+
+        // ---------------- 界面样式 ----------------
+
+        private void ApplyTheme()
+        {
+            Color accent = Color.FromArgb(31, 95, 168);
+            Color accentDark = Color.FromArgb(24, 76, 138);
+            Color border = Color.FromArgb(200, 212, 227);
+            Color text = Color.FromArgb(31, 58, 95);
+
+            foreach (Control c in GetAllControls(this))
+            {
+                Button b = c as Button;
+                if (b == null) continue;
+                b.FlatStyle = FlatStyle.Flat;
+                b.FlatAppearance.BorderSize = 1;
+                b.FlatAppearance.BorderColor = border;
+                b.FlatAppearance.MouseOverBackColor = Color.FromArgb(232, 240, 250);
+                b.FlatAppearance.MouseDownBackColor = Color.FromArgb(214, 228, 245);
+                b.BackColor = Color.White;
+                b.ForeColor = text;
+                b.Cursor = Cursors.Hand;
+            }
+
+            foreach (Button b in new Button[] { btnScan, btnRun })
+            {
+                b.FlatAppearance.BorderSize = 0;
+                b.BackColor = accent;
+                b.ForeColor = Color.White;
+                b.FlatAppearance.MouseOverBackColor = accentDark;
+                b.FlatAppearance.MouseDownBackColor = accentDark;
+            }
+
+            progressBar1.ForeColor = accent;
+
+            foreach (Panel p in new Panel[] { pnlLogs, pnlCols, pnlOpts, pnlPreview })
+            {
+                p.BackColor = Color.White;
+                p.Paint += CardPaint;
+            }
+
+            lblStatus.Text = "就绪";
+            lblStatus.ForeColor = Color.FromArgb(122, 140, 163);
+        }
+
+        private void CardPaint(object sender, PaintEventArgs e)
+        {
+            Panel p = (Panel)sender;
+            using (Pen pen = new Pen(Color.FromArgb(213, 222, 234)))
+            {
+                e.Graphics.DrawRectangle(pen, 0, 0, p.ClientSize.Width - 1, p.ClientSize.Height - 1);
+            }
+            using (SolidBrush brush = new SolidBrush(Color.FromArgb(31, 95, 168)))
+            {
+                e.Graphics.FillRectangle(brush, 1, 1, p.ClientSize.Width - 2, 3);
+            }
+        }
+
+        private static IEnumerable<Control> GetAllControls(Control root)
+        {
+            foreach (Control c in root.Controls)
+            {
+                yield return c;
+                foreach (Control sub in GetAllControls(c)) yield return sub;
+            }
         }
 
         // ---------------- 通用 ----------------
@@ -97,6 +196,22 @@ namespace LogChart
             btnOutBrowse.Enabled = !busy;
             progressBar1.Style = busy ? ProgressBarStyle.Marquee : ProgressBarStyle.Blocks;
             progressBar1.MarqueeAnimationSpeed = busy ? 40 : 0;
+            if (!busy) progressBar1.Value = 0;
+            lblStatus.Text = busy ? "正在处理，请稍候..." : "就绪";
+            lblStatus.ForeColor = busy ? Color.FromArgb(31, 95, 168) : Color.FromArgb(122, 140, 163);
+        }
+
+        private void ProgressUpdate(int done, int total)
+        {
+            if (InvokeRequired)
+            {
+                try { BeginInvoke(new Action<int, int>(ProgressUpdate), done, total); }
+                catch { }
+                return;
+            }
+            progressBar1.Style = ProgressBarStyle.Continuous;
+            progressBar1.Maximum = Math.Max(1, total);
+            progressBar1.Value = Math.Min(done, total);
         }
 
         // ---------------- 扫描 ----------------
@@ -107,11 +222,20 @@ namespace LogChart
             {
                 dlg.Description = "选择 Log 文件夹";
                 if (Directory.Exists(txtFolder.Text)) dlg.SelectedPath = txtFolder.Text;
-                if (dlg.ShowDialog(this) == DialogResult.OK) txtFolder.Text = dlg.SelectedPath;
+                if (dlg.ShowDialog(this) == DialogResult.OK)
+                {
+                    txtFolder.Text = dlg.SelectedPath;
+                    ScanFolder();
+                }
             }
         }
 
         private void btnScan_Click(object sender, EventArgs e)
+        {
+            ScanFolder();
+        }
+
+        private void ScanFolder()
         {
             if (_busy) return;
             string dir = txtFolder.Text.Trim();
@@ -126,9 +250,12 @@ namespace LogChart
             SetBusy(true);
             UiLog("开始扫描：" + dir);
 
+            bool recursive = chkRecursive.Checked;
+
             RunAsync(delegate
             {
-                string[] files = Directory.GetFiles(dir, "*.txt");
+                SearchOption option = recursive ? SearchOption.AllDirectories : SearchOption.TopDirectoryOnly;
+                string[] files = Directory.GetFiles(dir, "*.txt", option);
                 Array.Sort(files, StringComparer.OrdinalIgnoreCase);
                 List<LogFileData> list = new List<LogFileData>();
 
@@ -157,7 +284,8 @@ namespace LogChart
             delegate
             {
                 SetBusy(false);
-                UiLog("扫描完成，共 " + _files.Count + " 个 Log。请勾选纵坐标列后生成 Excel。");
+                UiLog("扫描完成，共 " + _files.Count + " 个 Log。");
+                SaveSettings();
             });
         }
 
@@ -179,14 +307,42 @@ namespace LogChart
                 it.Checked = true;
                 lvLogs.Items.Add(it);
             }
+
+            // 恢复上次勾选的 Log
+            if (_rememberedFiles != null && _rememberedFiles.Count > 0)
+            {
+                foreach (ListViewItem it in lvLogs.Items)
+                {
+                    it.Checked = _rememberedFiles.Contains(it.Text);
+                }
+                _rememberedFiles = null;
+            }
             lvLogs.EndUpdate();
 
-            // 默认勾选前两列，方便直接点生成
+            // 恢复上次勾选的列，否则默认前两列
             List<string> all = AllColumnNames();
-            for (int i = 0; i < all.Count && i < 2; i++) _checkedColumns.Add(all[i]);
-            RebuildColumnList();
+            if (_rememberedColumns != null && _rememberedColumns.Count > 0)
+            {
+                foreach (string c in _rememberedColumns)
+                {
+                    if (all.Exists(x => string.Equals(x, c, StringComparison.OrdinalIgnoreCase)))
+                        _checkedColumns.Add(c);
+                }
+                _rememberedColumns = null;
+            }
+            if (_checkedColumns.Count == 0)
+            {
+                foreach (string c in all)
+                {
+                    if (string.Equals(c, "StepID", StringComparison.OrdinalIgnoreCase)) continue;   // 步骤号不适合当曲线
+                    _checkedColumns.Add(c);
+                    if (_checkedColumns.Count >= 2) break;
+                }
+            }
 
+            RebuildColumnList();
             UpdateLogInfo();
+            InvalidatePreview();
         }
 
         // ---------------- 列列表 ----------------
@@ -207,18 +363,24 @@ namespace LogChart
 
         private void RebuildColumnList()
         {
-            _fillingCols = true;
-            clbCols.BeginUpdate();
-            clbCols.Items.Clear();
-            string filter = txtColFilter.Text.Trim();
-            foreach (string n in AllColumnNames())
+            bool restore = true;
+            try
             {
-                if (filter.Length > 0 && n.IndexOf(filter, StringComparison.OrdinalIgnoreCase) < 0) continue;
-                int i = clbCols.Items.Add(n);
-                clbCols.SetItemChecked(i, _checkedColumns.Contains(n));
+                restore = true;
+                clbCols.BeginUpdate();
+                clbCols.Items.Clear();
+                string filter = txtColFilter.Text.Trim();
+                foreach (string n in AllColumnNames())
+                {
+                    if (filter.Length > 0 && n.IndexOf(filter, StringComparison.OrdinalIgnoreCase) < 0) continue;
+                    int i = clbCols.Items.Add(n);
+                    clbCols.SetItemChecked(i, _checkedColumns.Contains(n));
+                }
             }
-            clbCols.EndUpdate();
-            _fillingCols = false;
+            finally
+            {
+                if (restore) clbCols.EndUpdate();
+            }
         }
 
         private void txtColFilter_TextChanged(object sender, EventArgs e)
@@ -228,17 +390,18 @@ namespace LogChart
 
         private void clbCols_ItemCheck(object sender, ItemCheckEventArgs e)
         {
-            if (_fillingCols) return;
             if (clbCols.Items.Count <= e.Index) return;
             string name = clbCols.Items[e.Index].ToString();
             if (e.NewValue == CheckState.Checked) _checkedColumns.Add(name);
             else _checkedColumns.Remove(name);
+            InvalidatePreview();
         }
 
         private void btnColAll_Click(object sender, EventArgs e)
         {
             foreach (object o in clbCols.Items) _checkedColumns.Add(o.ToString());
             RebuildColumnList();
+            InvalidatePreview();
         }
 
         private void btnColNone_Click(object sender, EventArgs e)
@@ -252,6 +415,7 @@ namespace LogChart
                 foreach (object o in clbCols.Items) _checkedColumns.Remove(o.ToString());
             }
             RebuildColumnList();
+            InvalidatePreview();
         }
 
         private void btnColRead_Click(object sender, EventArgs e)
@@ -262,6 +426,7 @@ namespace LogChart
                 if (n.IndexOf(" Read", StringComparison.OrdinalIgnoreCase) >= 0) _checkedColumns.Add(n);
             }
             RebuildColumnList();
+            InvalidatePreview();
         }
 
         private void btnColSet_Click(object sender, EventArgs e)
@@ -272,9 +437,10 @@ namespace LogChart
                 if (n.IndexOf(" Set", StringComparison.OrdinalIgnoreCase) >= 0) _checkedColumns.Add(n);
             }
             RebuildColumnList();
+            InvalidatePreview();
         }
 
-        // ---------------- Log 列表按钮 ----------------
+        // ---------------- Log 列表 ----------------
 
         private void btnCheckAll_Click(object sender, EventArgs e)
         {
@@ -289,11 +455,247 @@ namespace LogChart
         private void lvLogs_ItemChecked(object sender, ItemCheckedEventArgs e)
         {
             UpdateLogInfo();
+            InvalidatePreview();
         }
 
         private void UpdateLogInfo()
         {
             lblLogInfo.Text = "共 " + _files.Count + " 个 Log，已勾选 " + lvLogs.CheckedItems.Count + " 个";
+        }
+
+        private List<LogFileData> CheckedFileList()
+        {
+            List<LogFileData> list = new List<LogFileData>();
+            foreach (ListViewItem it in lvLogs.CheckedItems)
+            {
+                LogFileData d = it.Tag as LogFileData;
+                if (d != null) list.Add(d);
+            }
+            return list;
+        }
+
+        private List<string> CheckedColumnList()
+        {
+            List<string> cols = new List<string>();
+            foreach (string n in AllColumnNames())
+            {
+                if (_checkedColumns.Contains(n)) cols.Add(n);
+            }
+            return cols;
+        }
+
+        // ---------------- 过滤条件 ----------------
+
+        /// <summary>解析 "1,2" 或 "1-3" 这样的 StepID 条件</summary>
+        private static HashSet<int> ParseStepFilter(string text)
+        {
+            HashSet<int> set = new HashSet<int>();
+            if (string.IsNullOrEmpty(text)) return set;
+
+            string[] parts = text.Split(new char[] { ',', '，', ' ', ';', '、' }, StringSplitOptions.RemoveEmptyEntries);
+            foreach (string p in parts)
+            {
+                int dash = p.IndexOf('-');
+                if (dash > 0)
+                {
+                    int a, b;
+                    if (int.TryParse(p.Substring(0, dash), out a) && int.TryParse(p.Substring(dash + 1), out b))
+                    {
+                        if (a > b) { int t = a; a = b; b = t; }
+                        for (int i = a; i <= b && i - a < 1000; i++) set.Add(i);
+                    }
+                }
+                else
+                {
+                    int v;
+                    if (int.TryParse(p, out v)) set.Add(v);
+                }
+            }
+            return set;
+        }
+
+        private void FilterChanged(object sender, EventArgs e)
+        {
+            InvalidatePreview();
+        }
+
+        // ---------------- 预览 ----------------
+
+        private void InvalidatePreview()
+        {
+            try { pnlPreviewChart.Invalidate(); }
+            catch { }
+        }
+
+        private void PreviewChart_Resize(object sender, EventArgs e)
+        {
+            pnlPreviewChart.Invalidate();
+        }
+
+        private void btnRefreshPreview_Click(object sender, EventArgs e)
+        {
+            InvalidatePreview();
+        }
+
+        private void PreviewChart_Paint(object sender, PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.Clear(Color.White);
+
+            Rectangle rect = pnlPreviewChart.ClientRectangle;
+            using (Pen border = new Pen(Color.FromArgb(213, 222, 234)))
+            {
+                g.DrawRectangle(border, 0, 0, rect.Width - 1, rect.Height - 1);
+            }
+
+            try { DrawPreview(g, rect); }
+            catch { }
+        }
+
+        private void DrawPreview(Graphics g, Rectangle rect)
+        {
+            using (Font small = new Font("微软雅黑", 7.5F))
+            {
+                List<LogFileData> files = CheckedFileList();
+                List<string> cols = CheckedColumnList();
+                if (files.Count == 0) { DrawHint(g, rect, small, "先扫描并勾选 Log 文件"); return; }
+                if (cols.Count == 0) { DrawHint(g, rect, small, "勾选至少一列作为纵坐标"); return; }
+
+                double head = (double)numHead.Value;
+                double tail = (double)numTail.Value;
+                HashSet<int> steps = ParseStepFilter(txtSteps.Text);
+
+                // 每个 Log 过滤后的行索引
+                List<List<int>> idxList = new List<List<int>>();
+                foreach (LogFileData f in files)
+                {
+                    List<int> idx = new List<int>();
+                    double total = f.RawDuration;
+                    for (int i = 0; i < f.RawOffsets.Count; i++)
+                    {
+                        double t = f.RawOffsets[i];
+                        if (t < head || t > total - tail) continue;
+                        if (steps.Count > 0 && !steps.Contains(f.RawSteps[i])) continue;
+                        idx.Add(i);
+                    }
+                    idxList.Add(idx);
+                }
+
+                int colCount = Math.Min(3, cols.Count);
+
+                // 顶部图例：颜色对应 Log
+                float lx = 8;
+                using (SolidBrush tb = new SolidBrush(Color.FromArgb(70, 85, 105)))
+                {
+                    int maxLegend = Math.Min(files.Count, 8);
+                    for (int k = 0; k < maxLegend; k++)
+                    {
+                        string name = files[k].FileName;
+                        using (SolidBrush cb = new SolidBrush(PreviewColors[k % PreviewColors.Length]))
+                        {
+                            g.FillRectangle(cb, lx, 9, 12, 3);
+                        }
+                        g.DrawString(name, small, tb, lx + 15, 2);
+                        lx += g.MeasureString(name, small).Width + 26;
+                        if (lx > rect.Width - 70) break;
+                    }
+                }
+
+                int left = 44, right = 8, top = 32, bottom = 18;
+                int blockGap = 10;
+                int blockH = (rect.Height - top - bottom - blockGap * (colCount - 1)) / colCount;
+                if (blockH < 30) blockH = 30;
+                int plotW = Math.Max(20, rect.Width - left - right);
+
+                for (int c = 0; c < colCount; c++)
+                {
+                    Rectangle plot = new Rectangle(left, top + c * (blockH + blockGap), plotW, blockH);
+
+                    List<PointF[]> series = new List<PointF[]>();
+                    List<int> owners = new List<int>();
+                    double minT = double.MaxValue, maxT = double.MinValue;
+                    double minV = double.MaxValue, maxV = double.MinValue;
+
+                    for (int k = 0; k < files.Count; k++)
+                    {
+                        int ci = files[k].IndexOfColumn(cols[c]);
+                        if (ci < 0) continue;
+                        List<PointF> pts = new List<PointF>();
+                        List<int> idx = idxList[k];
+                        for (int m = 0; m < idx.Count; m++)
+                        {
+                            int i = idx[m];
+                            double[] v = files[k].RawValues[i];
+                            if (ci >= v.Length) continue;
+                            double y = v[ci];
+                            if (double.IsNaN(y)) continue;
+                            double t = files[k].RawOffsets[i];
+                            pts.Add(new PointF((float)t, (float)y));
+                            if (t < minT) minT = t;
+                            if (t > maxT) maxT = t;
+                            if (y < minV) minV = y;
+                            if (y > maxV) maxV = y;
+                        }
+                        if (pts.Count > 1)
+                        {
+                            series.Add(pts.ToArray());
+                            owners.Add(k);
+                        }
+                    }
+
+                    using (SolidBrush tb = new SolidBrush(Color.FromArgb(31, 58, 95)))
+                    {
+                        g.DrawString(cols[c], small, tb, plot.Left, plot.Top - 14);
+                    }
+
+                    if (series.Count == 0) continue;
+                    if (maxT <= minT) maxT = minT + 1;
+                    if (maxV <= minV) { maxV = minV + 1; minV = minV - 1; }
+
+                    using (Pen grid = new Pen(Color.FromArgb(235, 240, 246)))
+                    using (Pen axis = new Pen(Color.FromArgb(170, 185, 205)))
+                    using (SolidBrush label = new SolidBrush(Color.FromArgb(110, 125, 145)))
+                    {
+                        g.DrawLine(grid, plot.Left, plot.Top + plot.Height / 2f, plot.Right, plot.Top + plot.Height / 2f);
+                        g.DrawString(maxV.ToString("0.##"), small, label, 3, plot.Top - 6);
+                        g.DrawString(minV.ToString("0.##"), small, label, 3, plot.Bottom - 10);
+                        g.DrawString(minT.ToString("0.#"), small, label, plot.Left, plot.Bottom + 3);
+                        string maxS = maxT.ToString("0.#");
+                        SizeF sz = g.MeasureString(maxS, small);
+                        g.DrawString(maxS, small, label, plot.Right - sz.Width, plot.Bottom + 3);
+                        g.DrawLine(axis, plot.Left, plot.Top, plot.Left, plot.Bottom);
+                        g.DrawLine(axis, plot.Left, plot.Bottom, plot.Right, plot.Bottom);
+                    }
+
+                    for (int k = 0; k < series.Count; k++)
+                    {
+                        PointF[] pts = series[k];
+                        PointF[] mapped = new PointF[pts.Length];
+                        for (int i = 0; i < pts.Length; i++)
+                        {
+                            float x = plot.Left + (float)((pts[i].X - minT) / (maxT - minT) * plot.Width);
+                            float y = plot.Bottom - (float)((pts[i].Y - minV) / (maxV - minV) * plot.Height);
+                            mapped[i] = new PointF(x, y);
+                        }
+                        using (Pen pen = new Pen(PreviewColors[owners[k] % PreviewColors.Length], 1.3f))
+                        {
+                            g.DrawLines(pen, mapped);
+                        }
+                    }
+                }
+            }
+        }
+
+        private void DrawHint(Graphics g, Rectangle rect, Font font, string text)
+        {
+            using (SolidBrush b = new SolidBrush(Color.FromArgb(150, 162, 178)))
+            using (StringFormat sf = new StringFormat())
+            {
+                sf.Alignment = StringAlignment.Center;
+                sf.LineAlignment = StringAlignment.Center;
+                g.DrawString(text, font, b, new RectangleF(0, 0, rect.Width, rect.Height), sf);
+            }
         }
 
         // ---------------- 输出路径 ----------------
@@ -303,8 +705,9 @@ namespace LogChart
             using (SaveFileDialog dlg = new SaveFileDialog())
             {
                 dlg.Filter = "Excel 文件|*.xlsx";
-                dlg.FileName = "Log汇总.xlsx";
-                if (Directory.Exists(Path.GetDirectoryName(txtOut.Text))) dlg.InitialDirectory = Path.GetDirectoryName(txtOut.Text);
+                dlg.FileName = Path.GetFileName(txtOut.Text);
+                string dir = Path.GetDirectoryName(txtOut.Text);
+                if (Directory.Exists(dir)) dlg.InitialDirectory = dir;
                 if (dlg.ShowDialog(this) == DialogResult.OK) txtOut.Text = dlg.FileName;
             }
         }
@@ -335,23 +738,14 @@ namespace LogChart
         {
             if (_busy) return;
 
-            List<LogFileData> sel = new List<LogFileData>();
-            foreach (ListViewItem it in lvLogs.CheckedItems)
-            {
-                LogFileData d = it.Tag as LogFileData;
-                if (d != null) sel.Add(d);
-            }
+            List<LogFileData> sel = CheckedFileList();
             if (sel.Count == 0)
             {
                 MessageBox.Show(this, "请先勾选至少一个 Log 文件。", "提示", MessageBoxButtons.OK, MessageBoxIcon.Warning);
                 return;
             }
 
-            List<string> cols = new List<string>();
-            foreach (string n in AllColumnNames())
-            {
-                if (_checkedColumns.Contains(n)) cols.Add(n);
-            }
+            List<string> cols = CheckedColumnList();
             if (cols.Count == 0)
             {
                 MessageBox.Show(this, "请先勾选至少一列作为纵坐标（Y 轴）。", "提示", MessageBoxButtons.OK, MessageBoxIcon.Warning);
@@ -374,18 +768,31 @@ namespace LogChart
                 if (r != DialogResult.Yes) return;
             }
 
-            double head = (double)numHead.Value;
-            double tail = (double)numTail.Value;
+            ExportOptions opt = new ExportOptions();
+            opt.Files = sel;
+            opt.Columns = cols;
+            opt.TrimHead = (double)numHead.Value;
+            opt.TrimTail = (double)numTail.Value;
+            opt.StepFilter = ParseStepFilter(txtSteps.Text);
+            opt.Resample = chkResample.Checked;
+            opt.ResampleInterval = (double)numInterval.Value;
+            opt.ExportPng = chkPng.Checked;
+            opt.OutputPath = outPath;
+            opt.Log = UiLog;
+            opt.Progress = ProgressUpdate;
 
             SetBusy(true);
-            UiLog("开始生成：" + sel.Count + " 个 Log，选中 " + cols.Count + " 列，剔除前 " + head + " 秒、后 " + tail + " 秒。");
+            UiLog("开始生成：" + sel.Count + " 个 Log，选中 " + cols.Count + " 列，剔除前 " +
+                  opt.TrimHead + " 秒、后 " + opt.TrimTail + " 秒" +
+                  (opt.StepFilter.Count > 0 ? "，StepID 过滤 " + opt.StepFilter.Count + " 个" : "") +
+                  (opt.Resample ? "，重采样 " + opt.ResampleInterval + " 秒" : "") + "。");
 
             RunAsync(delegate
             {
                 ExcelExporter ex = new ExcelExporter();
                 try
                 {
-                    ex.Export(sel, cols, head, tail, outPath, UiLog);
+                    ex.Export(opt);
                 }
                 finally
                 {
@@ -397,8 +804,111 @@ namespace LogChart
                 SetBusy(false);
                 btnOpenResult.Enabled = File.Exists(outPath);
                 UiLog("生成完成：" + outPath);
+                SaveSettings();
                 MessageBox.Show(this, "Excel 已生成：\r\n" + outPath, "完成", MessageBoxButtons.OK, MessageBoxIcon.Information);
             });
+        }
+
+        // ---------------- 拖拽 ----------------
+
+        private void Form1_DragEnter(object sender, DragEventArgs e)
+        {
+            if (e.Data.GetDataPresent(DataFormats.FileDrop)) e.Effect = DragDropEffects.Copy;
+            else e.Effect = DragDropEffects.None;
+        }
+
+        private void Form1_DragDrop(object sender, DragEventArgs e)
+        {
+            string[] items = e.Data.GetData(DataFormats.FileDrop) as string[];
+            if (items == null || items.Length == 0) return;
+
+            string path = items[0];
+            if (Directory.Exists(path))
+            {
+                txtFolder.Text = path;
+                ScanFolder();
+            }
+            else if (File.Exists(path))
+            {
+                txtFolder.Text = Path.GetDirectoryName(path);
+                ScanFolder();
+            }
+        }
+
+        // ---------------- 设置记忆 ----------------
+
+        private void LoadSettings()
+        {
+            try
+            {
+                string file = SettingsFile;
+                if (!File.Exists(file)) return;
+
+                Dictionary<string, string> map = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                foreach (string line in File.ReadAllLines(file, Encoding.UTF8))
+                {
+                    if (line.Length == 0) continue;
+                    int i = line.IndexOf('=');
+                    if (i <= 0) continue;
+                    map[line.Substring(0, i).Trim()] = line.Substring(i + 1);
+                }
+
+                string v;
+                decimal dv;
+
+                if (map.TryGetValue("folder", out v) && Directory.Exists(v)) txtFolder.Text = v;
+                if (map.TryGetValue("output", out v) && v.Trim().Length > 0) txtOut.Text = v;
+                if (map.TryGetValue("trimhead", out v) && decimal.TryParse(v, NumberStyles.Float, CultureInfo.InvariantCulture, out dv) && dv >= 0 && dv <= numHead.Maximum) numHead.Value = dv;
+                if (map.TryGetValue("trimtail", out v) && decimal.TryParse(v, NumberStyles.Float, CultureInfo.InvariantCulture, out dv) && dv >= 0 && dv <= numTail.Maximum) numTail.Value = dv;
+                if (map.TryGetValue("steps", out v)) txtSteps.Text = v;
+                if (map.TryGetValue("columns", out v)) _rememberedColumns = SplitList(v);
+                if (map.TryGetValue("files", out v)) _rememberedFiles = SplitList(v);
+                if (map.TryGetValue("resample", out v)) chkResample.Checked = v.Trim() == "1";
+                if (map.TryGetValue("interval", out v) && decimal.TryParse(v, NumberStyles.Float, CultureInfo.InvariantCulture, out dv) && dv >= numInterval.Minimum && dv <= numInterval.Maximum) numInterval.Value = dv;
+                if (map.TryGetValue("png", out v)) chkPng.Checked = v.Trim() == "1";
+                if (map.TryGetValue("recursive", out v)) chkRecursive.Checked = v.Trim() == "1";
+            }
+            catch { }
+        }
+
+        private void SaveSettings()
+        {
+            try
+            {
+                StringBuilder sb = new StringBuilder();
+                sb.AppendLine("folder=" + txtFolder.Text.Trim());
+                sb.AppendLine("output=" + txtOut.Text.Trim());
+                sb.AppendLine("trimhead=" + numHead.Value.ToString(CultureInfo.InvariantCulture));
+                sb.AppendLine("trimtail=" + numTail.Value.ToString(CultureInfo.InvariantCulture));
+                sb.AppendLine("steps=" + txtSteps.Text.Trim());
+                sb.AppendLine("columns=" + string.Join("|", CheckedColumnList().ToArray()));
+                List<string> names = new List<string>();
+                foreach (ListViewItem it in lvLogs.CheckedItems) names.Add(it.Text);
+                sb.AppendLine("files=" + string.Join("|", names.ToArray()));
+                sb.AppendLine("resample=" + (chkResample.Checked ? "1" : "0"));
+                sb.AppendLine("interval=" + numInterval.Value.ToString(CultureInfo.InvariantCulture));
+                sb.AppendLine("png=" + (chkPng.Checked ? "1" : "0"));
+                sb.AppendLine("recursive=" + (chkRecursive.Checked ? "1" : "0"));
+                File.WriteAllText(SettingsFile, sb.ToString(), Encoding.UTF8);
+            }
+            catch { }
+        }
+
+        private static List<string> SplitList(string text)
+        {
+            List<string> list = new List<string>();
+            if (string.IsNullOrEmpty(text)) return list;
+            foreach (string s in text.Split(new char[] { '|' }, StringSplitOptions.RemoveEmptyEntries))
+            {
+                string t = s.Trim();
+                if (t.Length > 0) list.Add(t);
+            }
+            return list;
+        }
+
+        private void Form1_FormClosing(object sender, FormClosingEventArgs e)
+        {
+            SaveSettings();
         }
     }
 }
