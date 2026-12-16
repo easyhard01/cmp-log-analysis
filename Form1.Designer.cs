@@ -59,7 +59,6 @@ namespace LogChart
         private System.Windows.Forms.TextBox txtOut;
         private System.Windows.Forms.Button btnOutBrowse;
         private System.Windows.Forms.Button btnOpenFolder;
-        private System.Windows.Forms.CheckBox chkPng;
         private System.Windows.Forms.Label lblOutHint;
 
         // 底部
@@ -121,7 +120,6 @@ namespace LogChart
             this.txtOut = new System.Windows.Forms.TextBox();
             this.btnOutBrowse = new System.Windows.Forms.Button();
             this.btnOpenFolder = new System.Windows.Forms.Button();
-            this.chkPng = new System.Windows.Forms.CheckBox();
             this.lblOutHint = new System.Windows.Forms.Label();
             this.txtLog = new System.Windows.Forms.TextBox();
             this.btnRun = new System.Windows.Forms.Button();
@@ -482,7 +480,6 @@ namespace LogChart
             this.pnlOpts.Controls.Add(this.txtOut);
             this.pnlOpts.Controls.Add(this.btnOutBrowse);
             this.pnlOpts.Controls.Add(this.btnOpenFolder);
-            this.pnlOpts.Controls.Add(this.chkPng);
             this.pnlOpts.Controls.Add(this.lblOutHint);
             this.pnlOpts.Location = new System.Drawing.Point(16, 580);
             this.pnlOpts.Name = "pnlOpts";
@@ -634,17 +631,6 @@ namespace LogChart
             this.btnOpenFolder.Text = "打开目录";
             this.btnOpenFolder.UseVisualStyleBackColor = true;
             this.btnOpenFolder.Click += new System.EventHandler(this.btnOpenFolder_Click);
-            // 
-            // chkPng
-            // 
-            this.chkPng.AutoSize = true;
-            this.chkPng.ForeColor = System.Drawing.Color.FromArgb(31, 58, 95);
-            this.chkPng.Location = new System.Drawing.Point(1066, 74);
-            this.chkPng.Name = "chkPng";
-            this.chkPng.Size = new System.Drawing.Size(147, 21);
-            this.chkPng.TabIndex = 14;
-            this.chkPng.Text = "同时导出图表 PNG";
-            this.chkPng.UseVisualStyleBackColor = true;
             // 
             // lblOutHint
             // 

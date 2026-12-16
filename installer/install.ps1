@@ -1,4 +1,4 @@
-param(
+﻿param(
     [string]$Target = (Join-Path $env:LOCALAPPDATA 'Programs\CMPLogAnalysis'),
     [switch]$Quiet
 )
@@ -15,11 +15,21 @@ function Show-Msg([string]$Text, [string]$Icon) {
 }
 
 try {
-    # .NET Framework 4.8 检查
+    # .NET Framework 4.8 检查：未装则用安装包内置的离线包自动安装
     $release = 0
     try { $release = [int](Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\NET Framework Setup\NDP\v4\Full' -ErrorAction Stop).Release } catch { }
     if ($release -lt 528040) {
-        throw '未检测到 .NET Framework 4.8，请先安装后再运行本程序'
+        $netPkg = Join-Path $src 'NDP48-x86-x64-AllOS-ENU.exe'
+        if (Test-Path $netPkg) {
+            Write-Host ''
+            Write-Host '  未检测到 .NET Framework 4.8，正在自动安装（约 2-5 分钟，如弹出权限提示请点"是"）...'
+            Start-Process -FilePath $netPkg -ArgumentList '/q', '/norestart' -Wait | Out-Null
+            Start-Sleep -Seconds 2
+            try { $release = [int](Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\NET Framework Setup\NDP\v4\Full' -ErrorAction Stop).Release } catch { }
+        }
+        if ($release -lt 528040) {
+            throw '本程序需要 .NET Framework 4.8 或更高版本。自动安装未成功，请手动双击运行 NDP48-x86-x64-AllOS-ENU.exe 安装后再试'
+        }
     }
 
     Write-Host ''

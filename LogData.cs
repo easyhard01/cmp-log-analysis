@@ -102,6 +102,7 @@ namespace LogChart
             string[] lines = File.ReadAllLines(path, Encoding.Default);
             DateTime first = DateTime.MinValue;
             bool hasHeader = false;
+            int stepCellIndex = 2;   // StepID 在 cells 里的位置，默认第 3 格
 
             for (int li = 0; li < lines.Length; li++)
             {
@@ -117,6 +118,15 @@ namespace LogChart
                     {
                         d.Columns.Clear();
                         for (int i = 2; i < cells.Length; i++) d.Columns.Add(cells[i].Trim());
+                        // 记录 StepID 实际所在列，兼容列顺序不同的机台
+                        for (int i = 2; i < cells.Length; i++)
+                        {
+                            if (string.Equals(cells[i].Trim(), "StepID", StringComparison.OrdinalIgnoreCase))
+                            {
+                                stepCellIndex = i;
+                                break;
+                            }
+                        }
                         hasHeader = d.Columns.Count > 0;
                         continue;
                     }
@@ -124,7 +134,10 @@ namespace LogChart
                     if (d.Tag.Length == 0 && cells.Length >= 2)
                     {
                         string second = cells[1].Trim();
-                        if (second.Length > 0) d.Tag = second;
+                        // 设备名不含空格、不会太长；带空格的说明文字不当设备名
+                        if (second.Length > 0 && second.Length <= 20 && second.IndexOf(' ') < 0
+                            && second.IndexOf('\t') < 0)
+                            d.Tag = second;
                     }
                     continue;
                 }
@@ -135,16 +148,18 @@ namespace LogChart
                 if (!TryParseTime(cells[0], out t)) continue;
                 if (first == DateTime.MinValue) first = t;
 
-                // 第 2 列是 StepID
+                // StepID：按表头里 StepID 的实际列位置读取（默认第 3 格）
                 int step = -1;
-                if (cells.Length > 2)
+                if (stepCellIndex > 1 && stepCellIndex < cells.Length)
                 {
                     int tmp;
-                    if (int.TryParse(cells[2].Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out tmp))
+                    if (int.TryParse(cells[stepCellIndex].Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out tmp))
                         step = tmp;
                 }
 
                 double[] vals = new double[d.Columns.Count];
+                bool anyNumber = false;
+                int stepColIndex = d.Columns.FindIndex(x => string.Equals(x, "StepID", StringComparison.OrdinalIgnoreCase));
                 for (int i = 0; i < vals.Length; i++)
                 {
                     int ci = i + 2;              // 第 0 列时间、第 1 列名称、第 2 列 StepID
@@ -156,7 +171,11 @@ namespace LogChart
                             v = tmp;
                     }
                     vals[i] = v;
+                    if (!double.IsNaN(v) && i != stepColIndex) anyNumber = true;   // StepID 列不算数据值
                 }
+
+                // 只要这一行没有任何数值，就整行丢弃（说明行 / 标记行），后面的数据自动上移
+                if (!anyNumber) continue;
 
                 d.RawOffsets.Add(Math.Round((t - first).TotalSeconds, 3));
                 d.RawSteps.Add(step);

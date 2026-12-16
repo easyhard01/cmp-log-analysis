@@ -315,6 +315,12 @@ namespace LogChart
                     }
                 }
 
+                // 按文件名自然排序：0 (2)、0 (3) … 0 (9)、0 (10)、0 (11)，避免 0 (10) 排到 0 (2) 前面
+                list.Sort(delegate(LogFileData x, LogFileData y)
+                {
+                    return NaturalCompare(x.FileName, y.FileName);
+                });
+
                 Invoke(new Action(delegate { FillFileList(list); }));
             },
             delegate
@@ -368,11 +374,26 @@ namespace LogChart
             }
             if (_checkedColumns.Count == 0)
             {
+                // 默认勾选常用两列：FlowControl3 Read + Chem1inletPress Read
+                string[] prefer = { "FlowControl3 Read/ml/min", "Chem1inletPress Read/kpa" };
+                foreach (string p in prefer)
+                {
+                    foreach (string c in all)
+                    {
+                        if (string.Equals(c, p, StringComparison.OrdinalIgnoreCase) && !_checkedColumns.Contains(c))
+                        {
+                            _checkedColumns.Add(c);
+                            break;
+                        }
+                    }
+                }
+                // 找不到就退回前两列（跳过 StepID）
                 foreach (string c in all)
                 {
-                    if (string.Equals(c, "StepID", StringComparison.OrdinalIgnoreCase)) continue;   // 步骤号不适合当曲线
-                    _checkedColumns.Add(c);
                     if (_checkedColumns.Count >= 2) break;
+                    if (string.Equals(c, "StepID", StringComparison.OrdinalIgnoreCase)) continue;   // 步骤号不适合当曲线
+                    if (_checkedColumns.Contains(c)) continue;
+                    _checkedColumns.Add(c);
                 }
             }
 
@@ -529,8 +550,21 @@ namespace LogChart
             if (string.IsNullOrEmpty(text)) return set;
 
             string[] parts = text.Split(new char[] { ',', '，', ' ', ';', '、' }, StringSplitOptions.RemoveEmptyEntries);
-            foreach (string p in parts)
+            for (int pi = 0; pi < parts.Length; pi++)
             {
+                string p = parts[pi];
+                // "1 - 3" 会被空格拆成 1 / - / 3，这里合并成范围
+                if (p == "-" && pi > 0 && pi < parts.Length - 1)
+                {
+                    int a0, b0;
+                    if (int.TryParse(parts[pi - 1], out a0) && int.TryParse(parts[pi + 1], out b0))
+                    {
+                        if (a0 > b0) { int t0 = a0; a0 = b0; b0 = t0; }
+                        for (int i = a0; i <= b0 && i - a0 < 1000; i++) set.Add(i);
+                        pi++;
+                        continue;
+                    }
+                }
                 int dash = p.IndexOf('-');
                 if (dash > 0)
                 {
@@ -548,6 +582,38 @@ namespace LogChart
                 }
             }
             return set;
+        }
+
+        // 自然排序：0、0 (2)、0 (3) … 0 (9)、0 (10)、0 (11)，数字段按大小比较
+        private static int NaturalCompare(string a, string b)
+        {
+            if (a == null) a = "";
+            if (b == null) b = "";
+            int i = 0, j = 0;
+            while (i < a.Length && j < b.Length)
+            {
+                if (char.IsDigit(a[i]) && char.IsDigit(b[j]))
+                {
+                    int si = i, sj = j;
+                    while (i < a.Length && char.IsDigit(a[i])) i++;
+                    while (j < b.Length && char.IsDigit(b[j])) j++;
+                    string na = a.Substring(si, i - si).TrimStart('0');
+                    string nb = b.Substring(sj, j - sj).TrimStart('0');
+                    if (na.Length != nb.Length) return na.Length - nb.Length;
+                    int c = string.CompareOrdinal(na, nb);
+                    if (c != 0) return c;
+                }
+                else
+                {
+                    char ca = char.ToLowerInvariant(a[i]);
+                    char cb = char.ToLowerInvariant(b[j]);
+                    if (ca != cb) return ca.CompareTo(cb);
+                    i++;
+                    j++;
+                }
+            }
+            if (i >= a.Length && j >= b.Length) return 0;
+            return i >= a.Length ? -1 : 1;   // 短名在前，例如 0.txt 排在 0 (2).txt 前面
         }
 
         private void FilterChanged(object sender, EventArgs e)
@@ -908,8 +974,18 @@ namespace LogChart
             string outPath = txtOut.Text.Trim();
             if (outPath.Length == 0)
             {
-                MessageBox.Show(this, "请填写输出文件路径。", "提示", MessageBoxButtons.OK, MessageBoxIcon.Warning);
-                return;
+                // 没填路径就让用户选一个，不报错
+                using (SaveFileDialog dlg = new SaveFileDialog())
+                {
+                    dlg.Title = "选择输出 Excel 文件";
+                    dlg.Filter = "Excel 文件|*.xlsx";
+                    dlg.FileName = "Log汇总分析_" + DateTime.Now.ToString("yyyyMMdd_HHmmss") + ".xlsx";
+                    string dir = txtFolder.Text.Trim();
+                    if (Directory.Exists(dir)) dlg.InitialDirectory = dir;
+                    if (dlg.ShowDialog(this) != DialogResult.OK) return;
+                    outPath = dlg.FileName;
+                    txtOut.Text = outPath;
+                }
             }
             if (!outPath.EndsWith(".xlsx", StringComparison.OrdinalIgnoreCase)) outPath += ".xlsx";
             // 文件名自动带时间戳，避免同名覆盖；同一秒重复生成会追加序号
@@ -924,7 +1000,6 @@ namespace LogChart
             opt.StepFilter = ParseStepFilter(txtSteps.Text);
             opt.Resample = chkResample.Checked;
             opt.ResampleInterval = (double)numInterval.Value;
-            opt.ExportPng = chkPng.Checked;
             opt.OutputPath = outPath;
             opt.Log = UiLog;
             opt.Progress = ProgressUpdate;
@@ -1013,7 +1088,6 @@ namespace LogChart
                 if (map.TryGetValue("files", out v)) _rememberedFiles = SplitList(v);
                 if (map.TryGetValue("resample", out v)) chkResample.Checked = v.Trim() == "1";
                 if (map.TryGetValue("interval", out v) && decimal.TryParse(v, NumberStyles.Float, CultureInfo.InvariantCulture, out dv) && dv >= numInterval.Minimum && dv <= numInterval.Maximum) numInterval.Value = dv;
-                if (map.TryGetValue("png", out v)) chkPng.Checked = v.Trim() == "1";
                 if (map.TryGetValue("recursive", out v)) chkRecursive.Checked = v.Trim() == "1";
             }
             catch { }
@@ -1035,7 +1109,6 @@ namespace LogChart
                 sb.AppendLine("files=" + string.Join("|", names.ToArray()));
                 sb.AppendLine("resample=" + (chkResample.Checked ? "1" : "0"));
                 sb.AppendLine("interval=" + numInterval.Value.ToString(CultureInfo.InvariantCulture));
-                sb.AppendLine("png=" + (chkPng.Checked ? "1" : "0"));
                 sb.AppendLine("recursive=" + (chkRecursive.Checked ? "1" : "0"));
                 File.WriteAllText(SettingsFile, sb.ToString(), Encoding.UTF8);
             }

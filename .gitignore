@@ -6,3 +6,5 @@ obj/
 *.xlsx
 settings.ini
 dist/
+installer/dotnet/
+*.zip

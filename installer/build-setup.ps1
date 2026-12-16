@@ -1,4 +1,4 @@
-param(
+﻿param(
     [string]$Version = (Get-Date -Format 'yyyy.MM.dd'),
     [switch]$SkipBuild,
     [switch]$SkipTest,
@@ -74,6 +74,13 @@ if (Test-Path $readme) { Copy-Item $readme $payload -Force }
 
 Copy-Item (Join-Path $InstallerDir 'install.cmd') $payload -Force
 Copy-Item (Join-Path $InstallerDir 'uninstall.cmd') $payload -Force
+
+# .NET Framework 4.8 离线安装包（体积大，放在 installer/dotnet，不进 git）
+$netPkg = Join-Path $InstallerDir 'dotnet\NDP48-x86-x64-AllOS-ENU.exe'
+if (Test-Path $netPkg) {
+    Write-Host '  embed NDP48 offline installer'
+    Copy-Item $netPkg $payload -Force
+}
 
 $uninstall = Get-Content (Join-Path $InstallerDir 'uninstall.ps1') -Raw -Encoding UTF8
 Set-Content -Path (Join-Path $payload 'uninstall.ps1') -Value $uninstall -Encoding UTF8
