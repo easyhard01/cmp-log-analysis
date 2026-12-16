@@ -49,7 +49,7 @@ namespace LogChart
             lvLogs.SmallImageList = rowHeight;
 
             txtFolder.Text = Application.StartupPath;
-            txtOut.Text = Path.Combine(Application.StartupPath, "Log汇总.xlsx");
+            txtOut.Text = Path.Combine(Application.StartupPath, "Log汇总_" + DateTime.Now.ToString("yyyyMMdd_HHmmss") + ".xlsx");
             numHead.Value = 3m;
             numTail.Value = 1m;
 
@@ -155,6 +155,22 @@ namespace LogChart
             MessageBox.Show(this, msg, "提示", MessageBoxButtons.OK, MessageBoxIcon.Warning);
         }
 
+        /// <summary>把异常写进程序目录的 LogChart_error.log，方便远程排查</summary>
+        private static void WriteErrorLog(Exception ex)
+        {
+            try
+            {
+                string path = Path.Combine(Application.StartupPath, "LogChart_error.log");
+                using (StreamWriter w = new StreamWriter(path, true, System.Text.Encoding.UTF8))
+                {
+                    w.WriteLine("==== " + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + " ====");
+                    w.WriteLine(ex.ToString());
+                    w.WriteLine();
+                }
+            }
+            catch { }
+        }
+
         private void RunAsync(Action work, Action done)
         {
             Thread th = new Thread(delegate()
@@ -167,8 +183,9 @@ namespace LogChart
                 }
                 catch (Exception ex)
                 {
-                    UiLog("出错：" + ex.Message);
-                    MessageBoxShow("出错：" + ex.Message);
+                    WriteErrorLog(ex);
+                    UiLog("出错：" + ex.Message + "（详见 LogChart_error.log）");
+                    MessageBoxShow("出错：" + ex.Message + "\r\n\r\n详细信息已写入 LogChart_error.log");
                 }
                 if (ok && done != null)
                 {
@@ -215,6 +232,25 @@ namespace LogChart
         }
 
         // ---------------- 扫描 ----------------
+
+        /// <summary>把文件名里的时间戳换成当前时间；没有就追加，再保证不重名。</summary>
+        private static string MakeUniquePath(string path)
+        {
+            string dir = Path.GetDirectoryName(path);
+            string name = Path.GetFileNameWithoutExtension(path);
+            string ext = Path.GetExtension(path);
+            string stamp = DateTime.Now.ToString("yyyyMMdd_HHmmss");
+            name = System.Text.RegularExpressions.Regex.Replace(name, @"_\d{8}_\d{6}", "_" + stamp);
+            if (!name.Contains("_" + stamp)) name = name + "_" + stamp;
+            string full = Path.Combine(dir, name + ext);
+            int index = 2;
+            while (File.Exists(full))
+            {
+                full = Path.Combine(dir, name + "_" + index + ext);
+                index++;
+            }
+            return full;
+        }
 
         private void btnBrowse_Click(object sender, EventArgs e)
         {
@@ -521,6 +557,30 @@ namespace LogChart
 
         // ---------------- 预览 ----------------
 
+        private List<PreviewBlock> _previewBlocks = new List<PreviewBlock>();
+        private Point _previewMouse = new Point(-1, -1);
+
+        private class PreviewBlock
+        {
+            public Rectangle Plot;
+            public double MinT, MaxT, MinV, MaxV;
+            public List<PointF[]> Series = new List<PointF[]>();
+            public List<string> Names = new List<string>();
+            public List<Color> Colors = new List<Color>();
+        }
+
+        private void PreviewChart_MouseMove(object sender, MouseEventArgs e)
+        {
+            _previewMouse = e.Location;
+            pnlPreviewChart.Invalidate();
+        }
+
+        private void PreviewChart_MouseLeave(object sender, EventArgs e)
+        {
+            _previewMouse = new Point(-1, -1);
+            pnlPreviewChart.Invalidate();
+        }
+
         private void InvalidatePreview()
         {
             try { pnlPreviewChart.Invalidate(); }
@@ -550,13 +610,14 @@ namespace LogChart
             }
 
             try { DrawPreview(g, rect); }
-            catch { }
+            catch (Exception ex) { UiLog("预览绘制异常：" + ex.Message); }
         }
 
         private void DrawPreview(Graphics g, Rectangle rect)
         {
             using (Font small = new Font("微软雅黑", 7.5F))
             {
+                _previewBlocks.Clear();
                 List<LogFileData> files = CheckedFileList();
                 List<string> cols = CheckedColumnList();
                 if (files.Count == 0) { DrawHint(g, rect, small, "先扫描并勾选 Log 文件"); return; }
@@ -584,6 +645,29 @@ namespace LogChart
 
                 int colCount = Math.Min(3, cols.Count);
 
+                // 当前生效的数据范围（随剔除头/尾、StepID 变化）
+                double rangeMin = double.MaxValue, rangeMax = double.MinValue;
+                for (int k = 0; k < files.Count; k++)
+                {
+                    List<int> idx = idxList[k];
+                    if (idx.Count == 0) continue;
+                    double t0 = files[k].RawOffsets[idx[0]];
+                    double t1 = files[k].RawOffsets[idx[idx.Count - 1]];
+                    if (t0 < rangeMin) rangeMin = t0;
+                    if (t1 > rangeMax) rangeMax = t1;
+                }
+                float rangeW = 0;
+                using (SolidBrush rb = new SolidBrush(Color.FromArgb(120, 135, 155)))
+                {
+                    if (rangeMin <= rangeMax)
+                    {
+                        string rangeText = "范围 " + rangeMin.ToString("0.0") + "~" + rangeMax.ToString("0.0") +
+                                           "s（剔除前 " + head.ToString("0.#") + " / 后 " + tail.ToString("0.#") + " 秒）";
+                        rangeW = g.MeasureString(rangeText, small).Width;
+                        g.DrawString(rangeText, small, rb, rect.Width - rangeW - 8, 9);
+                    }
+                }
+
                 // 顶部图例：颜色对应 Log
                 float lx = 8;
                 using (SolidBrush tb = new SolidBrush(Color.FromArgb(70, 85, 105)))
@@ -598,7 +682,7 @@ namespace LogChart
                         }
                         g.DrawString(name, small, tb, lx + 15, 2);
                         lx += g.MeasureString(name, small).Width + 26;
-                        if (lx > rect.Width - 70) break;
+                        if (lx > rect.Width - 70 - rangeW) break;
                     }
                 }
 
@@ -653,6 +737,17 @@ namespace LogChart
                     if (maxT <= minT) maxT = minT + 1;
                     if (maxV <= minV) { maxV = minV + 1; minV = minV - 1; }
 
+                    PreviewBlock block = new PreviewBlock();
+                    block.Plot = plot;
+                    block.MinT = minT; block.MaxT = maxT; block.MinV = minV; block.MaxV = maxV;
+                    block.Series = series;
+                    for (int k = 0; k < owners.Count; k++)
+                    {
+                        block.Names.Add(files[owners[k]].FileName);
+                        block.Colors.Add(PreviewColors[owners[k] % PreviewColors.Length]);
+                    }
+                    _previewBlocks.Add(block);
+
                     using (Pen grid = new Pen(Color.FromArgb(235, 240, 246)))
                     using (Pen axis = new Pen(Color.FromArgb(170, 185, 205)))
                     using (SolidBrush label = new SolidBrush(Color.FromArgb(110, 125, 145)))
@@ -684,6 +779,64 @@ namespace LogChart
                         }
                     }
                 }
+
+                DrawCrosshair(g, small);
+            }
+        }
+
+        /// <summary>鼠标十字线 + 各曲线最近点的数值</summary>
+        private void DrawCrosshair(Graphics g, Font small)
+        {
+            if (_previewMouse.X < 0 || _previewMouse.Y < 0) return;
+
+            foreach (PreviewBlock b in _previewBlocks)
+            {
+                Rectangle p = b.Plot;
+                if (_previewMouse.X < p.Left || _previewMouse.X > p.Right) continue;
+                if (_previewMouse.Y < p.Top || _previewMouse.Y > p.Bottom) continue;
+
+                double t = b.MinT + (double)(_previewMouse.X - p.Left) / Math.Max(1, p.Width) * (b.MaxT - b.MinT);
+
+                using (Pen cross = new Pen(Color.FromArgb(130, 140, 160)))
+                {
+                    cross.DashStyle = DashStyle.Dash;
+                    cross.DashPattern = new float[] { 4f, 3f };
+                    g.DrawLine(cross, _previewMouse.X, p.Top, _previewMouse.X, p.Bottom);
+                }
+
+                System.Text.StringBuilder sb = new System.Text.StringBuilder();
+                sb.Append("t=" + t.ToString("0.00") + "s");
+                for (int k = 0; k < b.Series.Count && k < 6; k++)
+                {
+                    PointF[] pts = b.Series[k];
+                    int lo = 0, hi = pts.Length - 1;
+                    while (lo < hi)
+                    {
+                        int mid = (lo + hi) / 2;
+                        if (pts[mid].X < t) lo = mid + 1; else hi = mid;
+                    }
+                    int i0 = lo;
+                    if (i0 > 0 && Math.Abs(pts[i0 - 1].X - t) < Math.Abs(pts[i0].X - t)) i0--;
+                    float vx = p.Left + (float)((pts[i0].X - b.MinT) / Math.Max(1e-9, b.MaxT - b.MinT) * p.Width);
+                    float vy = p.Bottom - (float)((pts[i0].Y - b.MinV) / Math.Max(1e-9, b.MaxV - b.MinV) * p.Height);
+                    using (SolidBrush db = new SolidBrush(b.Colors[k]))
+                    {
+                        g.FillEllipse(db, vx - 3, vy - 3, 6, 6);
+                    }
+                    sb.Append("   " + b.Names[k] + "=" + pts[i0].Y.ToString("0.##"));
+                }
+
+                SizeF sz = g.MeasureString(sb.ToString(), small);
+                RectangleF box = new RectangleF(p.Left + 4, p.Top + 3, sz.Width + 8, sz.Height + 2);
+                using (SolidBrush bg = new SolidBrush(Color.FromArgb(235, 255, 255, 255)))
+                using (Pen bp = new Pen(Color.FromArgb(206, 216, 231)))
+                using (SolidBrush tb = new SolidBrush(Color.FromArgb(35, 52, 78)))
+                {
+                    g.FillRectangle(bg, box);
+                    g.DrawRectangle(bp, box.X, box.Y, box.Width, box.Height);
+                    g.DrawString(sb.ToString(), small, tb, box.Left + 4, box.Top + 1);
+                }
+                break;
             }
         }
 
@@ -759,14 +912,9 @@ namespace LogChart
                 return;
             }
             if (!outPath.EndsWith(".xlsx", StringComparison.OrdinalIgnoreCase)) outPath += ".xlsx";
+            // 文件名自动带时间戳，避免同名覆盖；同一秒重复生成会追加序号
+            outPath = MakeUniquePath(outPath);
             txtOut.Text = outPath;
-
-            if (File.Exists(outPath))
-            {
-                DialogResult r = MessageBox.Show(this, "文件已存在，要覆盖吗？\r\n" + outPath, "确认",
-                    MessageBoxButtons.YesNo, MessageBoxIcon.Question);
-                if (r != DialogResult.Yes) return;
-            }
 
             ExportOptions opt = new ExportOptions();
             opt.Files = sel;

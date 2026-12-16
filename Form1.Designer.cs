@@ -441,6 +441,8 @@ namespace LogChart
             this.pnlPreviewChart.TabIndex = 1;
             this.pnlPreviewChart.Paint += new System.Windows.Forms.PaintEventHandler(this.PreviewChart_Paint);
             this.pnlPreviewChart.Resize += new System.EventHandler(this.PreviewChart_Resize);
+            this.pnlPreviewChart.MouseMove += new System.Windows.Forms.MouseEventHandler(this.PreviewChart_MouseMove);
+            this.pnlPreviewChart.MouseLeave += new System.EventHandler(this.PreviewChart_MouseLeave);
             // 
             // lblPreviewHint
             // 
