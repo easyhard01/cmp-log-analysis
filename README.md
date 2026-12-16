@@ -19,6 +19,7 @@
 > - 用安装包安装时：程序自动检测，缺少 4.8 会**自动安装**（安装包内置 `NDP48-x86-x64-AllOS-ENU.exe` 离线包，无需联网）
 > - 自动安装失败时：手动双击安装包目录里的 `NDP48-x86-x64-AllOS-ENU.exe`，装完再运行安装程序
 > - 查看本机版本：`Win+R` 输入 `regedit`，查看 `HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\NET Framework Setup\NDP\v4\Full` 的 `Release` 值，**≥ 528040 才满足要求**
+> - 安装包分两个版本：**精简版**（101 KB，要求已装 4.8）、**完整离线版**（115.7 MB，内置 .NET 离线安装程序）。完整版超过 Gitee 100 MB 附件上限，请到公司共享盘获取
 
 运行方式二选一：
 
