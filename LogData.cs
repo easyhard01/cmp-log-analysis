@@ -35,30 +35,55 @@ namespace LogChart
             get { return RawOffsets.Count == 0 ? 0 : RawOffsets[RawOffsets.Count - 1]; }
         }
 
-        /// <summary>剔除开头 headSeconds 秒、结尾 tailSeconds 秒，并按 StepID 过滤（空集合=全部）</summary>
+        /// <summary>剔除头/尾秒数：只用于统计计算（均值、方差、异常判定），不裁剪曲线与汇总数据</summary>
+        public double TrimHead = 0;
+        public double TrimTail = 0;
+
+        /// <summary>按 StepID 过滤（空集合=全部）；头尾剔除时间只记录，不裁数据</summary>
         public void ApplyFilter(double headSeconds, double tailSeconds, HashSet<int> stepFilter)
         {
+            TrimHead = headSeconds;
+            TrimTail = tailSeconds;
             Times.Clear();
             Steps.Clear();
             Values.Clear();
             if (RawOffsets.Count == 0) return;
 
-            double total = RawOffsets[RawOffsets.Count - 1];
-            double from = headSeconds;
-            double to = total - tailSeconds;
             bool useStep = stepFilter != null && stepFilter.Count > 0;
 
             for (int i = 0; i < RawOffsets.Count; i++)
             {
-                double t = RawOffsets[i];
-                if (t < from) continue;
-                if (t > to) continue;
                 if (useStep && !stepFilter.Contains(RawSteps[i])) continue;
 
-                Times.Add(t);
+                Times.Add(RawOffsets[i]);
                 Steps.Add(RawSteps[i]);
                 Values.Add(RawValues[i]);
             }
+        }
+
+        /// <summary>统计窗口起点（首点 + 剔除头秒数）</summary>
+        public double StatStart
+        {
+            get { return Times.Count == 0 ? 0 : Times[0] + TrimHead; }
+        }
+
+        /// <summary>统计窗口终点（末点 - 剔除尾秒数）</summary>
+        public double StatEnd
+        {
+            get { return Times.Count == 0 ? 0 : Times[Times.Count - 1] - TrimTail; }
+        }
+
+        /// <summary>落在统计窗口内的行索引（均值/方差/异常判定只用这些行）</summary>
+        public List<int> StatRowIndexes()
+        {
+            List<int> rows = new List<int>();
+            double from = StatStart, to = StatEnd;
+            for (int i = 0; i < Times.Count; i++)
+            {
+                if (Times[i] < from || Times[i] > to) continue;
+                rows.Add(i);
+            }
+            return rows;
         }
 
         public int IndexOfColumn(string name)

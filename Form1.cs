@@ -711,8 +711,9 @@ namespace LogChart
 
                 int colCount = Math.Min(3, cols.Count);
 
-                // 当前生效的数据范围（随剔除头/尾、StepID 变化）
+                // 曲线为全部时间；统计窗口受剔除头/尾影响
                 double rangeMin = double.MaxValue, rangeMax = double.MinValue;
+                double statMin = double.MinValue, statMax = double.MaxValue;
                 for (int k = 0; k < files.Count; k++)
                 {
                     List<int> idx = idxList[k];
@@ -721,14 +722,17 @@ namespace LogChart
                     double t1 = files[k].RawOffsets[idx[idx.Count - 1]];
                     if (t0 < rangeMin) rangeMin = t0;
                     if (t1 > rangeMax) rangeMax = t1;
+                    if (t0 + head > statMin) statMin = t0 + head;
+                    if (t1 - tail < statMax) statMax = t1 - tail;
                 }
                 float rangeW = 0;
                 using (SolidBrush rb = new SolidBrush(Color.FromArgb(120, 135, 155)))
                 {
                     if (rangeMin <= rangeMax)
                     {
-                        string rangeText = "范围 " + rangeMin.ToString("0.0") + "~" + rangeMax.ToString("0.0") +
-                                           "s（剔除前 " + head.ToString("0.#") + " / 后 " + tail.ToString("0.#") + " 秒）";
+                        string rangeText = "全部 " + rangeMin.ToString("0.0") + "~" + rangeMax.ToString("0.0") +
+                                           "s（统计窗口 " + statMin.ToString("0.0") + "~" + statMax.ToString("0.0") +
+                                           "s，剔除前 " + head.ToString("0.#") + " / 后 " + tail.ToString("0.#") + " 秒）";
                         rangeW = g.MeasureString(rangeText, small).Width;
                         g.DrawString(rangeText, small, rb, rect.Width - rangeW - 8, 9);
                     }
@@ -1005,7 +1009,7 @@ namespace LogChart
             opt.Progress = ProgressUpdate;
 
             SetBusy(true);
-            UiLog("开始生成：" + sel.Count + " 个 Log，选中 " + cols.Count + " 列，剔除前 " +
+            UiLog("开始生成：" + sel.Count + " 个 Log，选中 " + cols.Count + " 列，曲线含全部时间，统计剔除前 " +
                   opt.TrimHead + " 秒、后 " + opt.TrimTail + " 秒" +
                   (opt.StepFilter.Count > 0 ? "，StepID 过滤 " + opt.StepFilter.Count + " 个" : "") +
                   (opt.Resample ? "，重采样 " + opt.ResampleInterval + " 秒" : "") + "。");

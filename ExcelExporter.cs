@@ -245,12 +245,11 @@ namespace LogChart
             info.DataRows = nRow;
             for (int j = 0; j < nCol; j++) info.ColumnIndex[f.Columns[j]] = j + 2;
 
-            // 异常点：按列算均值与 3σ，超出的单元格标红，并记录到清单
+            // 异常点：只用剔除窗口内的行算均值与 3σ，窗口内超出的单元格标红并记录到清单
+            List<int> statRows = f.StatRowIndexes();
             for (int j = 0; j < nCol; j++)
             {
-                List<int> allRows = new List<int>();
-                for (int i = 0; i < nRow; i++) allRows.Add(i);
-                List<double> values = LogMath.ColumnValues(f, j, allRows);
+                List<double> values = LogMath.ColumnValues(f, j, statRows);
                 if (values.Count < 3) continue;
 
                 double mean = LogMath.Mean(values);
@@ -259,8 +258,9 @@ namespace LogChart
                 double limit = 3 * sd;
 
                 int marked = 0;
-                for (int i = 0; i < nRow && marked < 300; i++)
+                for (int k = 0; k < statRows.Count && marked < 300; k++)
                 {
+                    int i = statRows[k];
                     double[] vals = f.Values[i];
                     if (j >= vals.Length) continue;
                     double v = vals[j];
@@ -319,7 +319,7 @@ namespace LogChart
         {
             int n = Math.Max(1, cols.Count);
             int totalCols = 1 + infos.Count * n;
-            string title = string.Format("Log 数据汇总（已剔除前 {0} 秒、后 {1} 秒", trimHead, trimTail);
+            string title = string.Format("Log 数据汇总（曲线为全部时间，统计已剔除前 {0} 秒、后 {1} 秒", trimHead, trimTail);
             if (_opt.StepFilter != null && _opt.StepFilter.Count > 0)
             {
                 List<int> steps = new List<int>(_opt.StepFilter);
@@ -458,10 +458,10 @@ namespace LogChart
                 bool hasWin = false;
                 for (int i = 0; i < infos.Count; i++)
                 {
-                    List<double> tsAll = infos[i].Data.Times;
-                    if (tsAll.Count == 0) continue;
-                    if (tsAll[0] > winStart) winStart = tsAll[0];
-                    if (tsAll[tsAll.Count - 1] < winEnd) winEnd = tsAll[tsAll.Count - 1];
+                    LogFileData d0 = infos[i].Data;
+                    if (d0.Times.Count == 0) continue;
+                    if (d0.StatStart > winStart) winStart = d0.StatStart;
+                    if (d0.StatEnd < winEnd) winEnd = d0.StatEnd;
                     hasWin = true;
                 }
                 if (!hasWin || winStart > winEnd) { winStart = 0; winEnd = 0; }
@@ -497,13 +497,7 @@ namespace LogChart
                     if (!info.ColumnIndex.TryGetValue(cols[j], out excelCol)) continue;
                     int dataIdx = excelCol - 2;
 
-                    List<double> vals = new List<double>();
-                    for (int r = 0; r < info.Data.Values.Count; r++)
-                    {
-                        double[] rowVals = info.Data.Values[r];
-                        if (dataIdx >= 0 && dataIdx < rowVals.Length && !double.IsNaN(rowVals[dataIdx]))
-                            vals.Add(rowVals[dataIdx]);
-                    }
+                    List<double> vals = LogMath.ColumnValues(info.Data, dataIdx, info.Data.StatRowIndexes());
                     if (vals.Count == 0) continue;
 
                     ws.Cells[statRow, 1].Value2 = seq;
@@ -553,8 +547,10 @@ namespace LogChart
                 foreach (int step in steps)
                 {
                     List<int> rowIdx = new List<int>();
-                    for (int i = 0; i < info.Data.Steps.Count; i++)
+                    List<int> statRows = info.Data.StatRowIndexes();   // 只统计剔除窗口内的行
+                    for (int k = 0; k < statRows.Count; k++)
                     {
+                        int i = statRows[k];
                         if (!groupByStep || info.Data.Steps[i] == step) rowIdx.Add(i);
                     }
                     if (rowIdx.Count == 0) continue;
